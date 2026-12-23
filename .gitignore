@@ -1,0 +1,7 @@
+node_modules/
+client/dist/
+server/.env
+server/uploads/videos/*
+server/uploads/posters/*
+!server/uploads/**/.gitkeep
+server/storage/cache/*.json

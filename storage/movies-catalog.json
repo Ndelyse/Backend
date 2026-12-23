@@ -1,0 +1,230 @@
+{
+    "teach-you-a-lesson": {
+        "title": "Teach You a Lesson",
+        "tmdb_id": 276161,
+        "source": "tmdb",
+        "media_type": "tv",
+        "genre": "Drama",
+        "country": "",
+        "year": "",
+        "rating": 0,
+        "description": "",
+        "poster_url": null,
+        "use_vidsrc": false,
+        "episodes": {
+            "Episode 1": "https://hgcloud.to/e/rkcsuqn0s1ro"
+        }
+    },
+    "memorist": {
+        "title": "Memorist",
+        "tmdb_id": 99478,
+        "media_type": "tv",
+        "genre": "Drama",
+        "episodes": {
+            "Episode 1": "https://hgcloud.to/e/c5394fg4y09c",
+            "Episode 2": "https://hgcloud.to/e/0fla05m2s7w0",
+            "Episode 3": "https://hgcloud.to/e/eopr0bv3huth",
+            "Episode 4": "https://hgcloud.to/e/cidldzly1x7u",
+            "Episode 5": "https://hgcloud.to/e/4pspq7s70dfx",
+            "Episode 6": "https://hgcloud.to/e/pmecd09ghjqi"
+        }
+    },
+    "berlin-season-2": {
+        "title": "Berlin — Season 2",
+        "tmdb_id": 146176,
+        "media_type": "tv",
+        "genre": "Drama",
+        "episodes": {
+            "S2 Ep1": "https://hgcloud.to/e/nhseilafyghs",
+            "S2 Ep2": "https://hgcloud.to/e/boixaav1b1b8",
+            "S2 Ep3": "https://hgcloud.to/e/8ojpwzi4t78d",
+            "S2 Ep4": "https://hgcloud.to/e/vmhp92imog6r",
+            "S2 Ep5": "https://hgcloud.to/e/sy9sq3fxobxm"
+        }
+    },
+    "agent-kim-reactivated": {
+        "title": "Agent Kim Reactivated",
+        "tmdb_id": 296206,
+        "media_type": "tv",
+        "genre": "Action",
+        "episodes": {
+            "Ep1": "https://hgcloud.to/e/yw9fa38tep2v",
+            "Ep2": "https://hgcloud.to/e/oojzggi5tfor",
+            "Ep3": "https://hgcloud.to/e/i9s66r2pklq5",
+            "Ep4": "https://hgcloud.to/e/tw5jc81kbspb",
+            "Ep5": "https://hgcloud.to/e/4fzl5gbmctp6",
+            "Ep6": "https://hgcloud.to/e/y4q38q9ro3g7",
+            "Ep7": "https://hgcloud.to/e/flvcmpo415fx",
+            "Ep8": "https://hgcloud.to/e/06nqlh7k9iby",
+            "Ep9": "https://hgcloud.to/e/v6j8g7p13ywr",
+            "Ep10": "https://hgcloud.to/e/qykvd7bmqgtz"
+        }
+    },
+    "xxx-return-of-xander-cage": {
+        "title": "XXX: Return of Xander Cage",
+        "tmdb_id": 47971,
+        "media_type": "movie",
+        "genre": "Action",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/rcymgknylohx"
+        }
+    },
+    "indemnity": {
+        "title": "Indemnity",
+        "tmdb_id": 854467,
+        "media_type": "movie",
+        "genre": "Action",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/g39s7v9jy7gw"
+        }
+    },
+    "in-the-grey": {
+        "title": "In the Grey",
+        "tmdb_id": 1122573,
+        "media_type": "movie",
+        "genre": "Action",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/hk8obr37pmgk"
+        }
+    },
+    "from-paris-with-love": {
+        "title": "From Paris with Love",
+        "tmdb_id": 26389,
+        "media_type": "movie",
+        "genre": "Action",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/d67be82jk6d6"
+        }
+    },
+    "evil-dead-burn": {
+        "title": "Evil Dead Burn",
+        "tmdb_id": 1212763,
+        "media_type": "movie",
+        "genre": "Horror",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/mojfz67ovev0"
+        }
+    },
+    "ready-or-not-2-here-i-come": {
+        "title": "Ready or Not 2: Here I Come",
+        "tmdb_id": 1266127,
+        "media_type": "movie",
+        "genre": "Horror",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/2sz1spi1ommy"
+        }
+    },
+    "fall": {
+        "title": "Fall",
+        "tmdb_id": 985939,
+        "media_type": "movie",
+        "genre": "Horror",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/20y0nv6bok2q"
+        }
+    },
+    "apex": {
+        "title": "Apex",
+        "tmdb_id": 763164,
+        "media_type": "movie",
+        "genre": "Horror",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/dkteljvxyuib"
+        }
+    },
+    "send-help": {
+        "title": "Send Help",
+        "tmdb_id": 1198994,
+        "media_type": "movie",
+        "genre": "Horror",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/nb69zafkk7z2"
+        }
+    },
+    "saiyaara": {
+        "title": "Saiyaara",
+        "tmdb_id": 1241634,
+        "media_type": "movie",
+        "genre": "Indian Cinema",
+        "episodes": {
+            "Part 1": "https://hgcloud.to/e/nvj2j20cil59",
+            "Part 2": "https://hgcloud.to/e/y815bhd3lxpc"
+        }
+    },
+    "blast": {
+        "title": "Blast",
+        "tmdb_id": 1515729,
+        "media_type": "movie",
+        "genre": "Indian Cinema",
+        "episodes": {
+            "Part 1": "https://hgcloud.to/e/xngslo3hic28",
+            "Part 2": "https://hgcloud.to/e/r3t0v279l4yy"
+        }
+    },
+    "mom": {
+        "title": "Mom",
+        "tmdb_id": 404604,
+        "media_type": "movie",
+        "genre": "Indian Cinema",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/2ydym48qbn6g"
+        }
+    },
+    "goat": {
+        "title": "GOAT",
+        "tmdb_id": 1297842,
+        "media_type": "movie",
+        "genre": "Animation",
+        "episodes": {
+            "Part 1": "https://hgcloud.to/e/ebyrfwlunpfv",
+            "Part 2": "https://hgcloud.to/e/cbcjbylkhdt1"
+        }
+    },
+    "the-croods": {
+        "title": "The Croods",
+        "tmdb_id": 49519,
+        "media_type": "movie",
+        "genre": "Animation",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/frdkg36og7co"
+        }
+    },
+    "avatar-fire-and-ash": {
+        "title": "Avatar: Fire and Ash",
+        "tmdb_id": 83533,
+        "media_type": "movie",
+        "genre": "Science Fiction",
+        "episodes": {
+            "Part 1": "https://hgcloud.to/e/g81xwiojlrhd",
+            "Part 2": "https://hgcloud.to/e/k2lx4acapfo9",
+            "Part 3": "https://hgcloud.to/e/87wymel1fega"
+        }
+    },
+    "spider-man-far-from-home": {
+        "title": "Spider-Man: Far From Home",
+        "tmdb_id": 429617,
+        "media_type": "movie",
+        "genre": "Science Fiction",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/0w4jm6k8ugpa"
+        }
+    },
+    "supergirl": {
+        "title": "Supergirl",
+        "tmdb_id": 1081003,
+        "media_type": "movie",
+        "genre": "Science Fiction",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/dg3911z33jih"
+        }
+    },
+    "spider-man-no-way-home": {
+        "title": "Spider-Man: No Way Home",
+        "tmdb_id": 634649,
+        "media_type": "movie",
+        "genre": "Science Fiction",
+        "episodes": {
+            "Full Movie": "https://hgcloud.to/e/nw81ze4j1t32"
+        }
+    }
+}
