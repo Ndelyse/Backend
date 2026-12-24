@@ -4,10 +4,20 @@ const fs = require('fs');
 const path = require('path');
 const { ROOT } = require('./env');
 
-const STORE_DIR = process.env.CINENOVA_STORAGE_DIR || path.join(ROOT, 'storage');
+const DEFAULT_STORE_DIR = path.join(ROOT, 'storage');
+const STORE_DIR = path.resolve(process.env.CINENOVA_STORAGE_DIR || DEFAULT_STORE_DIR);
 const UPLOAD_ROOT = process.env.CINENOVA_UPLOAD_DIR || path.join(ROOT, 'uploads');
 const UPLOAD_VIDEO_URL_PREFIX = '/uploads/videos/';
 const UPLOAD_POSTER_URL_PREFIX = '/uploads/posters/';
+
+if (STORE_DIR !== DEFAULT_STORE_DIR) {
+  fs.mkdirSync(STORE_DIR, { recursive: true });
+  for (const entry of fs.readdirSync(DEFAULT_STORE_DIR, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const target = path.join(STORE_DIR, entry.name);
+    if (!fs.existsSync(target)) fs.copyFileSync(path.join(DEFAULT_STORE_DIR, entry.name), target);
+  }
+}
 
 function readJson(name, def = []) {
   try {

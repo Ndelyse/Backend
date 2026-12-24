@@ -16,7 +16,10 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 
 function serveFile(req, res, file, { cache = false } = {}) {
   fs.stat(file, (err, st) => {
-    if (err || !st.isFile()) return false;
+    if (err || !st.isFile()) {
+      if (!res.headersSent) res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Not found');
+    }
     const type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
     const headers = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': cache ? 'public, max-age=604800' : 'no-cache' };
     const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
