@@ -1,19 +1,21 @@
 'use strict';
-// Sessions, CSRF, users store, password hashing (PHP bcrypt-compatible).
+// PostgreSQL-backed users and sessions, CSRF, and password hashing.
 const crypto = require('crypto');
 const store = require('./store');
+const { pool } = require('./database');
 const { ApiError } = require('./http');
+const { env } = require('./env');
 
 const COOKIE = 'cinenova_sid';
 const IDLE_TIMEOUT = 12 * 60 * 60;
+const SESSION_TTL_SECONDS = 7 * 86400;
 const MAX_ATTEMPTS = 5, LOCKOUT = 5 * 60;
 
 let bcrypt = null;
 try { bcrypt = require('bcryptjs'); } catch { /* optional: scrypt fallback below */ }
 
-// ---------- password hashing ----------
 function hashPassword(pw) {
-  if (bcrypt) return bcrypt.hashSync(pw, 10).replace(/^\$2[ab]\$/, '$2y$'); // PHP-compatible
+  if (bcrypt) return bcrypt.hashSync(pw, 10).replace(/^\$2[ab]\$/, '$2y$');
   const salt = crypto.randomBytes(16);
   return 'scrypt$' + salt.toString('hex') + '$' + crypto.scryptSync(pw, salt, 64).toString('hex');
 }
@@ -31,15 +33,146 @@ function verifyPassword(pw, hash) {
   return false;
 }
 
-// ---------- users ----------
-const readUsers = async () => { const u = await store.readJson('users.json', []); return Array.isArray(u) ? u : []; };
-const writeUsers = (u) => store.writeJson('users.json', u);
-const findByUsername = async (n) => (await readUsers()).find((u) => String(u.username || '').toLowerCase() === String(n).toLowerCase()) || null;
-const findByEmail = async (e) => (await readUsers()).find((u) => String(u.email || '').toLowerCase() === String(e).toLowerCase()) || null;
-const findById = async (id) => (await readUsers()).find((u) => Number(u.id) === Number(id)) || null;
-
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const validEmail = (e) => EMAIL_RE.test(String(e)) && String(e).length <= 254;
+const dbUser = (row) => row ? ({
+  id: Number(row.id), username: row.username, name: row.name, email: row.email,
+  password_hash: row.password_hash, role: row.role, plan: row.plan, status: row.status,
+  joined: row.joined instanceof Date ? row.joined.toISOString().slice(0, 10) : row.joined || null,
+}) : null;
+
+async function initialize() {
+  await pool.query('DELETE FROM cinenova_sessions WHERE expires_at <= now()');
+  const migrationKey = 'legacy-json-users-v1';
+  const applied = await pool.query('SELECT 1 FROM cinenova_schema_migrations WHERE migration_key = $1', [migrationKey]);
+  if (applied.rowCount) return;
+
+  const legacyUsers = await store.readLegacyJson('users.json', []);
+  if (!Array.isArray(legacyUsers)) throw new Error('Legacy users data must be a JSON array.');
+  for (const legacy of legacyUsers) {
+    const username = String(legacy.username || '').trim();
+    const email = String(legacy.email || '').trim();
+    const passwordHash = String(legacy.password_hash || '');
+    if (!/^[a-zA-Z0-9_]{3,20}$/.test(username) || !validEmail(email) || !passwordHash) {
+      console.warn(`Skipping invalid legacy user record (id: ${String(legacy.id || 'unknown')}).`);
+      continue;
+    }
+    const joined = /^\d{4}-\d{2}-\d{2}$/.test(String(legacy.joined || '')) ? legacy.joined : null;
+    try {
+      const values = [
+        username, String(legacy.name || username), email, passwordHash,
+        legacy.role === 'admin' ? 'admin' : 'user', String(legacy.plan || 'Free'),
+        legacy.status === 'suspended' ? 'suspended' : 'active', joined,
+      ];
+      if (Number.isSafeInteger(Number(legacy.id)) && Number(legacy.id) > 0) {
+        await pool.query(
+          `INSERT INTO cinenova_users (id, username, name, email, password_hash, role, plan, status, joined)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING`,
+          [Number(legacy.id), ...values],
+        );
+      } else {
+        await pool.query(
+          `INSERT INTO cinenova_users (username, name, email, password_hash, role, plan, status, joined)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING`,
+          values,
+        );
+      }
+    } catch (error) {
+      if (error.code === '23505') {
+        console.warn(`Skipping duplicate legacy user record for "${username}".`);
+        continue;
+      }
+      throw error;
+    }
+  }
+  await pool.query(
+    `SELECT setval(pg_get_serial_sequence('cinenova_users', 'id'),
+      COALESCE((SELECT MAX(id) FROM cinenova_users), 1),
+      EXISTS (SELECT 1 FROM cinenova_users))`,
+  );
+  await pool.query(
+    'INSERT INTO cinenova_schema_migrations (migration_key) VALUES ($1) ON CONFLICT DO NOTHING',
+    [migrationKey],
+  );
+}
+
+const readUsers = async () => (await pool.query('SELECT * FROM cinenova_users ORDER BY id')).rows.map(dbUser);
+const findByUsername = async (username) => dbUser((await pool.query(
+  'SELECT * FROM cinenova_users WHERE lower(username) = lower($1) LIMIT 1', [String(username)],
+)).rows[0]);
+const findByEmail = async (email) => dbUser((await pool.query(
+  'SELECT * FROM cinenova_users WHERE lower(email) = lower($1) LIMIT 1', [String(email)],
+)).rows[0]);
+const findById = async (id) => dbUser((await pool.query(
+  'SELECT * FROM cinenova_users WHERE id = $1', [Number(id)],
+)).rows[0]);
+
+async function insertUser({ username, name, email, password_hash, role = 'user', plan = 'Free', status = 'active', joined = null }) {
+  const result = await pool.query(
+    `INSERT INTO cinenova_users (username, name, email, password_hash, role, plan, status, joined)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+    [username, name || username, email, password_hash, role, plan, status, joined],
+  );
+  return dbUser(result.rows[0]);
+}
+
+async function createUser({ username, name, email, password, role = 'user', plan = 'Free', status = 'active' }) {
+  username = String(username || '').trim();
+  email = String(email || '').trim();
+  if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) throw new Error('Username must be 3–20 characters: letters, numbers, and underscores only.');
+  if (!validEmail(email)) throw new Error('A valid email address is required.');
+  if (Buffer.byteLength(String(password || '')) < 8) throw new Error('Password must be at least 8 characters long.');
+  return insertUser({
+    username, name: String(name || username), email, password_hash: hashPassword(password),
+    role, plan, status, joined: new Date().toISOString().slice(0, 10),
+  });
+}
+
+async function seedAdmin() {
+  const username = String(env('ADMIN_USERNAME', 'elyse') || 'elyse').trim();
+  const password = String(env('ADMIN_PASSWORD', '') || '');
+  if (!password) {
+    console.warn('ADMIN_PASSWORD is not configured; startup admin seeding is skipped.');
+    return null;
+  }
+  if (!bcrypt) throw new Error('bcryptjs is required to seed the admin account.');
+  if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) throw new Error('ADMIN_USERNAME must be 3–20 letters, numbers, or underscores.');
+  if (Buffer.byteLength(password) < 8) throw new Error('ADMIN_PASSWORD must be at least 8 characters long.');
+
+  const existing = await findByUsername(username);
+  const password_hash = hashPassword(password);
+  if (existing) {
+    return updateUser(existing.id, {
+      username, password_hash, role: 'admin', status: 'active',
+    });
+  }
+
+  const email = String(env('ADMIN_EMAIL', `${username}@cinenova.local`) || '').trim();
+  if (!validEmail(email)) throw new Error('ADMIN_EMAIL must be a valid email address.');
+  return insertUser({
+    username, name: username, email, password_hash,
+    role: 'admin', plan: 'Free', status: 'active', joined: new Date().toISOString().slice(0, 10),
+  });
+}
+
+async function updateUser(id, changes) {
+  const columns = { username: 'username', name: 'name', email: 'email', password_hash: 'password_hash', role: 'role', plan: 'plan', status: 'status' };
+  const fields = Object.keys(columns).filter((key) => Object.prototype.hasOwnProperty.call(changes, key));
+  if (!fields.length) return findById(id);
+  const values = fields.map((key) => changes[key]);
+  values.push(Number(id));
+  const assignments = fields.map((key, index) => `${columns[key]} = $${index + 1}`);
+  assignments.push('updated_at = now()');
+  const result = await pool.query(
+    `UPDATE cinenova_users SET ${assignments.join(', ')} WHERE id = $${values.length} RETURNING *`,
+    values,
+  );
+  return dbUser(result.rows[0]);
+}
+async function deleteUser(id) {
+  const result = await pool.query('DELETE FROM cinenova_users WHERE id = $1', [Number(id)]);
+  return result.rowCount > 0;
+}
 
 async function register(username, email, password) {
   username = String(username).trim(); email = String(email).trim();
@@ -50,14 +183,19 @@ async function register(username, email, password) {
   if (!errors.length && await findByUsername(username)) errors.push('That username is already taken.');
   if (!errors.length && await findByEmail(email)) errors.push('An account with that email already exists.');
   if (errors.length) return { ok: false, errors };
-  const users = await readUsers();
-  const user = {
-    id: users.reduce((m, u) => Math.max(m, Number(u.id) || 0), 0) + 1,
-    username, name: username, email, password_hash: hashPassword(password),
-    role: 'user', plan: 'Free', status: 'active', joined: new Date().toISOString().slice(0, 10),
-  };
-  users.push(user); await writeUsers(users);
-  return { ok: true, user };
+  try {
+    const user = await insertUser({
+      username, name: username, email, password_hash: hashPassword(password), role: 'user',
+      plan: 'Free', status: 'active', joined: new Date().toISOString().slice(0, 10),
+    });
+    return { ok: true, user };
+  } catch (error) {
+    if (error.code !== '23505') throw error;
+    const duplicate = error.constraint === 'cinenova_users_username_lower_uidx'
+      ? 'That username is already taken.'
+      : 'An account with that email already exists.';
+    return { ok: false, errors: [duplicate] };
+  }
 }
 
 const publicUser = (u) => ({
@@ -65,41 +203,86 @@ const publicUser = (u) => ({
   email: u.email || '', role: u.role || 'user', plan: u.plan || 'Free', joined: u.joined || null,
 });
 
-// ---------- sessions (in memory) ----------
-const sessions = new Map();
-setInterval(() => {
-  const now = Date.now();
-  for (const [id, s] of sessions) if (now - s.touched > 7 * 864e5) sessions.delete(id);
-}, 3600e3).unref();
+function secureCookie(ctx, maxAge = null) {
+  const forwardedProto = String(ctx.req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const secure = forwardedProto === 'https' || !!ctx.req.socket.encrypted;
+  return `${COOKIE}=${ctx.sid || ''}; Path=/; HttpOnly; SameSite=Lax${maxAge === null ? '' : `; Max-Age=${maxAge}`}${secure ? '; Secure' : ''}`;
+}
+
+async function loadSession(ctx) {
+  ctx.session = {};
+  ctx.sessionLoaded = false;
+  ctx.sessionsToDelete = [];
+  if (!ctx.sid) { ctx.sessionLoaded = true; return; }
+  if (!/^[a-f0-9]{48}$/.test(ctx.sid)) {
+    ctx.sid = null;
+    ctx.setCookie = secureCookie(ctx, 0);
+    ctx.sessionLoaded = true;
+    return;
+  }
+  const sessionHash = crypto.createHash('sha256').update(ctx.sid).digest('hex');
+  const result = await pool.query(
+    'SELECT session_data FROM cinenova_sessions WHERE session_hash = $1 AND expires_at > now()',
+    [sessionHash],
+  );
+  if (!result.rowCount) {
+    ctx.sid = null;
+    ctx.setCookie = secureCookie(ctx, 0);
+    ctx.sessionLoaded = true;
+    return;
+  }
+  ctx.session = result.rows[0].session_data || {};
+  ctx.sessionLoaded = true;
+}
 
 function startSession(ctx) {
-  let s = ctx.sid && sessions.get(ctx.sid);
-  if (!s) {
+  if (!ctx.sid) {
     ctx.sid = crypto.randomBytes(24).toString('hex');
-    s = { data: {}, touched: Date.now() };
-    sessions.set(ctx.sid, s);
-    const secure = ctx.req.headers['x-forwarded-proto'] === 'https' || ctx.req.socket.encrypted;
-    ctx.setCookie = `${COOKIE}=${ctx.sid}; Path=/; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+    ctx.session = {};
+    ctx.setCookie = secureCookie(ctx);
   }
-  s.touched = Date.now();
-  ctx.session = s.data;
-  return s.data;
+  if (!ctx.session) ctx.session = {};
+  return ctx.session;
 }
+
+async function saveSession(ctx) {
+  if (!ctx.sessionLoaded) return;
+  for (const oldId of ctx.sessionsToDelete || []) {
+    const oldHash = crypto.createHash('sha256').update(oldId).digest('hex');
+    await pool.query('DELETE FROM cinenova_sessions WHERE session_hash = $1', [oldHash]);
+  }
+  if (!ctx.sid) return;
+  const sessionHash = crypto.createHash('sha256').update(ctx.sid).digest('hex');
+  const parsedUserId = Number(ctx.session.user_id);
+  const userId = Number.isSafeInteger(parsedUserId) && parsedUserId > 0 ? parsedUserId : null;
+  await pool.query(
+    `INSERT INTO cinenova_sessions (session_hash, user_id, session_data, touched_at, expires_at)
+     VALUES ($1, $2, $3::jsonb, now(), now() + ($4 * interval '1 second'))
+     ON CONFLICT (session_hash) DO UPDATE SET user_id = EXCLUDED.user_id,
+       session_data = EXCLUDED.session_data, touched_at = now(), expires_at = EXCLUDED.expires_at`,
+    [sessionHash, userId, JSON.stringify(ctx.session || {}), SESSION_TTL_SECONDS],
+  );
+}
+
 function regenerate(ctx) {
-  const old = sessions.get(ctx.sid);
-  if (ctx.sid) sessions.delete(ctx.sid);
-  ctx.sid = null; startSession(ctx);
-  if (old) Object.assign(ctx.session, old.data);
+  const previous = { ...(ctx.session || {}) };
+  if (ctx.sid) (ctx.sessionsToDelete || (ctx.sessionsToDelete = [])).push(ctx.sid);
+  ctx.sid = null;
+  ctx.session = {};
+  startSession(ctx);
+  Object.assign(ctx.session, previous);
 }
 function destroySession(ctx) {
-  if (ctx.sid) sessions.delete(ctx.sid);
-  ctx.setCookie = `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`;
-  ctx.sid = null; ctx.session = {};
+  if (ctx.sid) (ctx.sessionsToDelete || (ctx.sessionsToDelete = [])).push(ctx.sid);
+  ctx.sid = null;
+  ctx.session = {};
+  ctx.setCookie = secureCookie(ctx, 0);
 }
 
 const now = () => Math.floor(Date.now() / 1000);
 
 async function currentUser(ctx) {
+  if (!ctx.sid) return null;
   const s = startSession(ctx);
   if (!s.user_id) return null;
   if (s.last_seen > 0 && now() - s.last_seen > IDLE_TIMEOUT) { destroySession(ctx); return null; }
@@ -136,7 +319,6 @@ function safeReturnUrl(url) {
   return !url || url.startsWith('//') || /^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? '' : url;
 }
 
-// ---------- guards ----------
 async function requireLogin(ctx) { const u = await currentUser(ctx); if (!u) throw new ApiError('Authentication required.', 401); return u; }
 async function requireAdmin(ctx) { const u = await requireLogin(ctx); if ((u.role || 'user') !== 'admin') throw new ApiError('Admin access required.', 403); return u; }
 function requireCsrf(ctx) {
@@ -145,7 +327,8 @@ function requireCsrf(ctx) {
 }
 
 module.exports = {
-  hashPassword, verifyPassword, readUsers, writeUsers, findByUsername, findByEmail, findById, validEmail,
-  register, publicUser, startSession, currentUser, loginRecord, destroySession, lockoutRemaining,
+  initialize, hashPassword, verifyPassword, readUsers, findByUsername, findByEmail, findById,
+  insertUser, createUser, seedAdmin, updateUser, deleteUser, validEmail, register, publicUser,
+  loadSession, saveSession, startSession, currentUser, loginRecord, destroySession, lockoutRemaining,
   attemptLogin, csrfToken, csrfValid, safeReturnUrl, requireLogin, requireAdmin, requireCsrf, COOKIE,
 };

@@ -8,6 +8,7 @@ const { pool } = require('./database');
 const { parseCookies, parseRequest, sendJson, ApiError } = require('./http');
 const auth = require('./auth');
 const routes = require('./routes');
+const services = require('./services');
 
 const DIST = process.env.CINENOVA_CLIENT_DIR || path.resolve(ROOT, '../client/dist');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -43,16 +44,25 @@ async function handleApi(req, res, url, name) {
   const handler = routes[name];
   if (!handler) return sendJson(res, { success: false, error: 'Not found.' }, 404);
   const ctx = { req, res, url, method: req.method, sid: parseCookies(req.headers.cookie)[auth.COOKIE], session: {}, setCookie: null, query: {}, body: {}, files: {} };
+  let sessionSaveAttempted = false;
   try {
     Object.assign(ctx, await parseRequest(req, url));
+    await auth.loadSession(ctx);
     if (ctx.method === 'POST') { // PHP-style method override
       const o = String(ctx.body._method || ctx.query._method || '').toUpperCase();
       if (['PUT', 'PATCH', 'DELETE'].includes(o)) ctx.method = o;
     }
     const result = await handler(ctx, req);
+    sessionSaveAttempted = true;
+    await auth.saveSession(ctx);
     if (ctx.setCookie) res.setHeader('Set-Cookie', ctx.setCookie);
     sendJson(res, result, 200);
   } catch (e) {
+    if (!sessionSaveAttempted) {
+      sessionSaveAttempted = true;
+      try { await auth.saveSession(ctx); }
+      catch (sessionError) { console.error('Could not persist API session:', sessionError); e = sessionError; }
+    }
     if (ctx.setCookie) res.setHeader('Set-Cookie', ctx.setCookie);
     if (e instanceof ApiError) return sendJson(res, { success: false, error: e.message, ...e.extra }, e.status);
     console.error(e);
@@ -93,6 +103,9 @@ server.headersTimeout = 60000;
 const PORT = Number(env('PORT', 3000));
 async function start() {
   await store.initialize();
+  await auth.initialize();
+  await auth.seedAdmin();
+  await services.initialize();
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(PORT, resolve);

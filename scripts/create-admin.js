@@ -4,6 +4,7 @@
 //   node scripts/create-admin.js <username> <password> [email]
 const auth = require('../src/auth');
 const store = require('../src/store');
+const { pool } = require('../src/database');
 
 const [username, password, email] = process.argv.slice(2);
 if (!username || !password || password.length < 8) {
@@ -12,24 +13,24 @@ if (!username || !password || password.length < 8) {
 }
 (async () => {
   await store.initialize();
-  const users = await auth.readUsers();
-  let user = users.find((u) => String(u.username).toLowerCase() === username.toLowerCase());
+  await auth.initialize();
+  const user = await auth.findByUsername(username);
   if (user) {
-    user.password_hash = auth.hashPassword(password);
-    user.role = 'admin'; user.status = 'active';
-    if (email) user.email = email;
+    await auth.updateUser(user.id, {
+      password_hash: auth.hashPassword(password), role: 'admin', status: 'active',
+      ...(email ? { email } : {}),
+    });
     console.log(`Updated existing user "${user.username}" -> admin, password reset.`);
   } else {
-    user = {
-      id: users.reduce((m, u) => Math.max(m, Number(u.id) || 0), 0) + 1, username, name: username,
-      email: email || `${username}@cinenova.local`, password_hash: auth.hashPassword(password),
-      role: 'admin', plan: 'Free', status: 'active', joined: new Date().toISOString().slice(0, 10),
-    };
-    users.push(user);
+    await auth.createUser({
+      username, name: username, email: email || `${username}@cinenova.local`,
+      password, role: 'admin', plan: 'Free', status: 'active',
+    });
     console.log(`Created admin "${username}".`);
   }
-  await auth.writeUsers(users);
+  await pool.end();
 })().catch((error) => {
   console.error('Could not create admin:', error);
+  pool.end().catch((closeError) => console.error('Could not close PostgreSQL pool:', closeError));
   process.exitCode = 1;
 });

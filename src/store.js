@@ -10,6 +10,7 @@ const STORE_DIR = path.resolve(process.env.CINENOVA_STORAGE_DIR || DEFAULT_STORE
 const UPLOAD_ROOT = process.env.CINENOVA_UPLOAD_DIR || path.join(ROOT, 'uploads');
 const UPLOAD_VIDEO_URL_PREFIX = '/uploads/videos/';
 const UPLOAD_POSTER_URL_PREFIX = '/uploads/posters/';
+const SCHEMA_FILE = path.resolve(__dirname, '..', 'schema.sql');
 
 if (STORE_DIR !== DEFAULT_STORE_DIR) {
   fs.mkdirSync(STORE_DIR, { recursive: true });
@@ -23,12 +24,8 @@ if (STORE_DIR !== DEFAULT_STORE_DIR) {
 const keyFor = (name) => path.basename(name, '.json');
 
 async function initialize() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS cinenova_store (
-      store_key text PRIMARY KEY,
-      store_value jsonb NOT NULL
-    )
-  `);
+  const schema = fs.readFileSync(SCHEMA_FILE, 'utf8');
+  await pool.query(schema);
 
   for (const entry of fs.readdirSync(STORE_DIR, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
@@ -52,10 +49,22 @@ async function readJson(name, def = []) {
   return data !== null && typeof data === 'object' ? data : def;
 }
 
+async function readLegacyJson(name, def = []) {
+  const result = await pool.query('SELECT store_value FROM cinenova_store WHERE store_key = $1', [keyFor(name)]);
+  if (result.rows.length) {
+    const data = result.rows[0].store_value;
+    return data !== null && typeof data === 'object' ? data : def;
+  }
+  const file = path.join(STORE_DIR, path.basename(name));
+  if (!fs.existsSync(file)) return def;
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  return data !== null && typeof data === 'object' ? data : def;
+}
+
 async function writeJson(name, data) {
   await pool.query(
     `INSERT INTO cinenova_store (store_key, store_value) VALUES ($1, $2::jsonb)
-     ON CONFLICT (store_key) DO UPDATE SET store_value = EXCLUDED.store_value`,
+     ON CONFLICT (store_key) DO UPDATE SET store_value = EXCLUDED.store_value, updated_at = now()`,
     [keyFor(name), JSON.stringify(data)],
   );
   return true;
@@ -150,6 +159,6 @@ const isoDate = (d = new Date()) => d.toISOString().replace(/\.\d{3}Z$/, '+00:00
 
 module.exports = {
   STORE_DIR, UPLOAD_ROOT, UPLOAD_VIDEO_URL_PREFIX, UPLOAD_POSTER_URL_PREFIX,
-  initialize, readJson, writeJson, readCatalog, writeCatalog, nextId, slugify, syntheticId,
+  initialize, readJson, readLegacyJson, writeJson, readCatalog, writeCatalog, nextId, slugify, syntheticId,
   parseEpisodeLines, episodesToLines, isoDate, crc32,
 };

@@ -6,26 +6,135 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { env } = require('./env');
 const store = require('./store');
+const { pool } = require('./database');
 
 // ---------- analytics ----------
 const MAX_ROWS = 5000;
 const guessDevice = (ua) => { ua = ua.toLowerCase(); if (ua.includes('ipad') || ua.includes('tablet')) return 'Tablet'; if (ua.includes('mobi') || ua.includes('android') || ua.includes('iphone')) return 'Mobile'; return ua === '' ? 'Unknown' : 'Desktop'; };
 const guessBrowser = (ua) => { ua = ua.toLowerCase(); if (ua.includes('edg/')) return 'Edge'; if (ua.includes('chrome/') && !ua.includes('chromium')) return 'Chrome'; if (ua.includes('firefox/')) return 'Firefox'; if (ua.includes('safari/') && !ua.includes('chrome')) return 'Safari'; return ua === '' ? 'Unknown' : 'Other'; };
 
+async function initialize() {
+  const migrations = [
+    { key: 'legacy-visits-v1', name: 'visits.json' },
+    { key: 'legacy-subscribers-v1', name: 'subscribers.json' },
+    { key: 'legacy-updates-v1', name: 'updates.json' },
+  ];
+  for (const migration of migrations) {
+    const applied = await pool.query(
+      'SELECT 1 FROM cinenova_schema_migrations WHERE migration_key = $1', [migration.key],
+    );
+    if (applied.rowCount) continue;
+    const legacy = await store.readLegacyJson(migration.name, []);
+    if (!Array.isArray(legacy)) throw new Error(`Legacy ${migration.name} data must be a JSON array.`);
+
+    if (migration.name === 'visits.json') {
+      for (const row of legacy) {
+        const pathName = String(row.path || '/').slice(0, 200);
+        const visitedAt = Number.isFinite(Date.parse(row.timestamp || '')) ? new Date(row.timestamp) : new Date();
+        const values = [
+          pathName, row.ip_hash ? String(row.ip_hash).slice(0, 16) : null,
+          String(row.device || 'Unknown').slice(0, 20), String(row.browser || 'Unknown').slice(0, 20),
+          row.referrer ? String(row.referrer).slice(0, 255) : null, visitedAt,
+        ];
+        if (Number.isSafeInteger(Number(row.id)) && Number(row.id) > 0) {
+          await pool.query(
+            `INSERT INTO cinenova_visits (id, path, ip_hash, device, browser, referrer, visited_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING`,
+            [Number(row.id), ...values],
+          );
+        } else {
+          await pool.query(
+            `INSERT INTO cinenova_visits (path, ip_hash, device, browser, referrer, visited_at)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            values,
+          );
+        }
+      }
+      await pool.query(`SELECT setval(pg_get_serial_sequence('cinenova_visits', 'id'),
+        COALESCE((SELECT MAX(id) FROM cinenova_visits), 1), EXISTS (SELECT 1 FROM cinenova_visits))`);
+    } else if (migration.name === 'subscribers.json') {
+      for (const row of legacy) {
+        const email = String(row.email || '').trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 190) continue;
+        const status = row.status === 'unsubscribed' ? 'unsubscribed' : 'active';
+        const subscribedAt = Number.isFinite(Date.parse(row.subscribed_at || '')) ? new Date(row.subscribed_at) : new Date();
+        const lastSentAt = Number.isFinite(Date.parse(row.last_sent_at || '')) ? new Date(row.last_sent_at) : null;
+        if (Number.isSafeInteger(Number(row.id)) && Number(row.id) > 0) {
+          await pool.query(
+            `INSERT INTO cinenova_newsletter_subscribers (id, email, status, subscribed_at, last_sent_at)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+            [Number(row.id), email, status, subscribedAt, lastSentAt],
+          );
+        } else {
+          await pool.query(
+            `INSERT INTO cinenova_newsletter_subscribers (email, status, subscribed_at, last_sent_at)
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+            [email, status, subscribedAt, lastSentAt],
+          );
+        }
+      }
+      await pool.query(`SELECT setval(pg_get_serial_sequence('cinenova_newsletter_subscribers', 'id'),
+        COALESCE((SELECT MAX(id) FROM cinenova_newsletter_subscribers), 1),
+        EXISTS (SELECT 1 FROM cinenova_newsletter_subscribers))`);
+    } else {
+      for (const row of legacy) {
+        const message = String(row.message || '').trim().slice(0, 300);
+        if (!message) continue;
+        const createdAt = Number.isFinite(Date.parse(row.created_at || '')) ? new Date(row.created_at) : new Date();
+        const values = [message, row.movie_slug || null, row.movie_title ? String(row.movie_title).slice(0, 255) : null, createdAt];
+        if (Number.isSafeInteger(Number(row.id)) && Number(row.id) > 0) {
+          await pool.query(
+            `INSERT INTO cinenova_updates (id, message, movie_slug, movie_title, created_at)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING`,
+            [Number(row.id), ...values],
+          );
+        } else {
+          await pool.query(
+            `INSERT INTO cinenova_updates (message, movie_slug, movie_title, created_at)
+             VALUES ($1, $2, $3, $4)`,
+            values,
+          );
+        }
+      }
+      await pool.query(`SELECT setval(pg_get_serial_sequence('cinenova_updates', 'id'),
+        COALESCE((SELECT MAX(id) FROM cinenova_updates), 1), EXISTS (SELECT 1 FROM cinenova_updates))`);
+    }
+
+    await pool.query(
+      'INSERT INTO cinenova_schema_migrations (migration_key) VALUES ($1) ON CONFLICT DO NOTHING',
+      [migration.key],
+    );
+  }
+}
+
 async function trackVisit(req, visitPath) {
-  const rows = await store.readJson('visits.json', []);
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   const ua = String(req.headers['user-agent'] || '');
   let ref = null;
   try { ref = req.headers.referer ? new URL(req.headers.referer).host : null; } catch { /* ignore */ }
-  rows.push({
-    id: store.nextId(rows), path: visitPath,
-    ip_hash: ip ? crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16) : null,
-    device: guessDevice(ua), browser: guessBrowser(ua), referrer: ref, timestamp: store.isoDate(),
-  });
-  await store.writeJson('visits.json', rows.length > MAX_ROWS ? rows.slice(-MAX_ROWS) : rows);
+  await pool.query(
+    `INSERT INTO cinenova_visits (path, ip_hash, device, browser, referrer)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [
+      String(visitPath || '/').slice(0, 200),
+      ip ? crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16) : null,
+      guessDevice(ua), guessBrowser(ua), ref ? ref.slice(0, 255) : null,
+    ],
+  );
+  await pool.query(
+    `DELETE FROM cinenova_visits WHERE id IN (
+       SELECT id FROM cinenova_visits ORDER BY visited_at DESC, id DESC OFFSET $1
+     )`,
+    [MAX_ROWS],
+  );
 }
-const visits = () => store.readJson('visits.json', []);
+const visits = async () => (await pool.query(
+  `SELECT id, path, ip_hash, device, browser, referrer, visited_at
+   FROM cinenova_visits ORDER BY visited_at, id`,
+)).rows.map((row) => ({
+  id: Number(row.id), path: row.path, ip_hash: row.ip_hash, device: row.device,
+  browser: row.browser, referrer: row.referrer, timestamp: new Date(row.visited_at).toISOString(),
+}));
 async function analyticsSummary(days = 30) {
   const rows = await visits(), cutoff = Date.now() - days * 864e5;
   const byDay = {}, byDevice = {}, byPath = {}; let total = 0;
@@ -45,19 +154,43 @@ async function analyticsSummary(days = 30) {
     unique_ip_hashes: new Set(rows.map((r) => r.ip_hash).filter(Boolean)).size,
   };
 }
-const recentVisits = async (limit = 100) => (await visits()).slice().reverse().slice(0, limit);
+const recentVisits = async (limit = 100) => (await pool.query(
+  `SELECT id, path, ip_hash, device, browser, referrer, visited_at
+   FROM cinenova_visits ORDER BY visited_at DESC, id DESC LIMIT $1`,
+  [Math.max(1, Math.min(500, Number(limit) || 100))],
+)).rows.map((row) => ({
+  id: Number(row.id), path: row.path, ip_hash: row.ip_hash, device: row.device,
+  browser: row.browser, referrer: row.referrer, timestamp: new Date(row.visited_at).toISOString(),
+}));
 
 // ---------- newsletter ----------
-const SUBS = 'subscribers.json';
 async function subscribe(email) {
   email = String(email).trim().toLowerCase();
-  const rows = await store.readJson(SUBS, []);
-  const ex = rows.find((r) => String(r.email || '').toLowerCase() === email && (r.status || 'active') === 'active');
-  if (ex) return { created: false, subscriber: ex };
-  const item = { id: store.nextId(rows), email, status: 'active', subscribed_at: store.isoDate(), last_sent_at: null };
-  rows.unshift(item);
-  await store.writeJson(SUBS, rows.slice(0, 10000));
-  return { created: true, subscriber: item };
+  const existing = await pool.query(
+    'SELECT * FROM cinenova_newsletter_subscribers WHERE lower(email) = lower($1)', [email],
+  );
+  if (existing.rowCount && existing.rows[0].status === 'active') return { created: false, subscriber: existing.rows[0] };
+  if (existing.rowCount) {
+    const reactivated = await pool.query(
+      `UPDATE cinenova_newsletter_subscribers SET status = 'active', subscribed_at = now()
+       WHERE id = $1 RETURNING *`,
+      [existing.rows[0].id],
+    );
+    return { created: true, subscriber: reactivated.rows[0] };
+  }
+  try {
+    const inserted = await pool.query(
+      `INSERT INTO cinenova_newsletter_subscribers (email) VALUES ($1) RETURNING *`, [email],
+    );
+    return { created: true, subscriber: inserted.rows[0] };
+  } catch (error) {
+    if (error.code !== '23505') throw error;
+    const raced = await pool.query(
+      'SELECT * FROM cinenova_newsletter_subscribers WHERE lower(email) = lower($1)', [email],
+    );
+    if (raced.rowCount && raced.rows[0].status === 'active') return { created: false, subscriber: raced.rows[0] };
+    throw error;
+  }
 }
 const mailFrom = () => { const f = String(env('MAIL_FROM', '') || '').trim(); return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f) ? f : 'noreply@cinenova.example'; };
 function sendMail(to, subject, body) {
@@ -74,33 +207,175 @@ function sendMail(to, subject, body) {
   });
 }
 async function sendUpdate(update) {
-  const rows = await store.readJson(SUBS, []);
-  const active = rows.filter((r) => (r.status || 'active') === 'active' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(r.email || '').trim()));
+  const active = (await pool.query(
+    `SELECT id, email FROM cinenova_newsletter_subscribers
+     WHERE status = 'active' AND email ~ '^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$'`,
+  )).rows;
   let body = 'CineNova — New Movie Update\n\n';
   if (update.movie_title) body += `Movie: ${update.movie_title}\n\n`;
   body += (update.message || 'New update from CineNova.') + '\n\nStay tuned for more movies and updates from CineNova.\n';
   let sent = 0, failed = 0;
   for (const s of active) (await sendMail(s.email, 'New Movie Update — CineNova', body)) ? sent++ : failed++;
   if (sent > 0) {
-    const set = new Set(active.map((s) => s.email.toLowerCase())), now = store.isoDate();
-    await store.writeJson(SUBS, (await store.readJson(SUBS, [])).map((r) => (set.has(String(r.email || '').toLowerCase()) ? { ...r, last_sent_at: now } : r)));
+    await pool.query(
+      `UPDATE cinenova_newsletter_subscribers SET last_sent_at = now()
+       WHERE id = ANY($1::integer[])`,
+      [active.map((s) => Number(s.id))],
+    );
   }
   return { recipients: active.length, sent, failed, mail_configured: String(env('MAIL_FROM', '') || '').trim() !== '' };
 }
 
 // ---------- updates ----------
 async function latestUpdates(limit = 5) {
-  const rows = (await store.readJson('updates.json', [])).slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-  return rows.slice(0, Math.max(1, Math.min(limit, 20)));
+  return (await pool.query(
+    'SELECT id, message, movie_slug, movie_title, created_at FROM cinenova_updates ORDER BY created_at DESC, id DESC LIMIT $1',
+    [Math.max(1, Math.min(limit, 20))],
+  )).rows.map((row) => ({ ...row, id: Number(row.id), created_at: new Date(row.created_at).toISOString() }));
 }
 async function addUpdate(message, movieSlug = null, movieTitle = null) {
-  const rows = await store.readJson('updates.json', []);
-  const item = { id: store.nextId(rows), message: message.trim(), movie_slug: movieSlug, movie_title: movieTitle, created_at: store.isoDate() };
-  rows.unshift(item);
-  await store.writeJson('updates.json', rows.slice(0, 100));
+  const result = await pool.query(
+    `INSERT INTO cinenova_updates (message, movie_slug, movie_title)
+     VALUES ($1, $2, $3) RETURNING id, message, movie_slug, movie_title, created_at`,
+    [message.trim(), movieSlug, movieTitle],
+  );
+  const item = { ...result.rows[0], id: Number(result.rows[0].id), created_at: new Date(result.rows[0].created_at).toISOString() };
   try { item.delivery = await sendUpdate(item); }
   catch (e) { item.delivery = { recipients: 0, sent: 0, failed: 0, mail_configured: false, error: e.message }; }
   return item;
+}
+
+// ---------- account media ----------
+async function listWatchlist(userId) {
+  const result = await pool.query(
+    `SELECT media_type, item_id, title, poster_url, watch_url, created_at, updated_at
+     FROM cinenova_watchlist WHERE user_id = $1 ORDER BY updated_at DESC, item_id`,
+    [userId],
+  );
+  return result.rows.map((row) => ({ ...row, id: row.item_id }));
+}
+async function saveWatchlistItem(userId, item) {
+  const result = await pool.query(
+    `INSERT INTO cinenova_watchlist (user_id, media_type, item_id, title, poster_url, watch_url)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (user_id, media_type, item_id) DO UPDATE SET
+       title = EXCLUDED.title, poster_url = EXCLUDED.poster_url, watch_url = EXCLUDED.watch_url,
+       updated_at = now()
+     RETURNING media_type, item_id, title, poster_url, watch_url, created_at, updated_at`,
+    [userId, item.media_type, item.item_id, item.title, item.poster_url, item.watch_url],
+  );
+  return { ...result.rows[0], id: result.rows[0].item_id };
+}
+async function syncWatchlist(userId, items) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const item of items) {
+      await client.query(
+        `INSERT INTO cinenova_watchlist (user_id, media_type, item_id, title, poster_url, watch_url)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (user_id, media_type, item_id) DO UPDATE SET
+           title = EXCLUDED.title, poster_url = EXCLUDED.poster_url, watch_url = EXCLUDED.watch_url,
+           updated_at = now()`,
+        [userId, item.media_type, item.item_id, item.title, item.poster_url, item.watch_url],
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  return listWatchlist(userId);
+}
+async function deleteWatchlistItem(userId, mediaType, itemId) {
+  const result = await pool.query(
+    'DELETE FROM cinenova_watchlist WHERE user_id = $1 AND media_type = $2 AND item_id = $3',
+    [userId, mediaType, itemId],
+  );
+  return result.rowCount > 0;
+}
+
+async function listWatchProgress(userId) {
+  return (await pool.query(
+    `SELECT media_type, item_id, title, poster_url, watch_url, season_number, episode_number,
+      position_seconds, duration_seconds, updated_at
+     FROM cinenova_watch_progress WHERE user_id = $1 ORDER BY updated_at DESC`,
+    [userId],
+  )).rows.map((row) => ({ ...row, id: row.item_id }));
+}
+async function saveWatchProgress(userId, progress) {
+  const result = await pool.query(
+    `INSERT INTO cinenova_watch_progress
+       (user_id, media_type, item_id, title, poster_url, watch_url, season_number, episode_number, position_seconds, duration_seconds)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     ON CONFLICT (user_id, media_type, item_id, season_number, episode_number) DO UPDATE SET
+       title = EXCLUDED.title, poster_url = EXCLUDED.poster_url, watch_url = EXCLUDED.watch_url,
+       position_seconds = EXCLUDED.position_seconds, duration_seconds = EXCLUDED.duration_seconds, updated_at = now()
+     RETURNING media_type, item_id, title, poster_url, watch_url, season_number, episode_number,
+       position_seconds, duration_seconds, updated_at`,
+    [
+      userId, progress.media_type, progress.item_id, progress.title, progress.poster_url, progress.watch_url,
+      progress.season_number, progress.episode_number, progress.position_seconds, progress.duration_seconds,
+    ],
+  );
+  return { ...result.rows[0], id: result.rows[0].item_id };
+}
+async function syncWatchProgress(userId, items) {
+  for (const progress of items) await saveWatchProgress(userId, progress);
+  return listWatchProgress(userId);
+}
+async function deleteWatchProgress(userId, mediaType, itemId, seasonNumber, episodeNumber) {
+  const result = await pool.query(
+    `DELETE FROM cinenova_watch_progress
+     WHERE user_id = $1 AND media_type = $2 AND item_id = $3
+       AND season_number = $4 AND episode_number = $5`,
+    [userId, mediaType, itemId, seasonNumber, episodeNumber],
+  );
+  return result.rowCount > 0;
+}
+
+async function listComments(mediaType, itemId) {
+  return (await pool.query(
+    `SELECT client_id, media_type, item_id, author_name, body, created_at
+     FROM cinenova_comments WHERE media_type = $1 AND item_id = $2
+     ORDER BY created_at DESC, id DESC LIMIT 200`,
+    [mediaType, itemId],
+  )).rows.map((row) => ({
+    client_id: row.client_id, media_type: row.media_type, item_id: row.item_id,
+    name: row.author_name, text: row.body, date: new Date(row.created_at).toISOString(),
+  }));
+}
+async function addComment({ clientId, userId, mediaType, itemId, name, text }) {
+  const result = await pool.query(
+    `INSERT INTO cinenova_comments (client_id, user_id, media_type, item_id, author_name, body)
+     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (client_id) DO NOTHING
+     RETURNING client_id, media_type, item_id, author_name, body, created_at`,
+    [clientId, userId, mediaType, itemId, name, text],
+  );
+  if (result.rowCount) {
+    const row = result.rows[0];
+    return {
+      created: true, comment: {
+        client_id: row.client_id, media_type: row.media_type, item_id: row.item_id,
+        name: row.author_name, text: row.body, date: new Date(row.created_at).toISOString(),
+      },
+    };
+  }
+  const existing = await pool.query(
+    `SELECT client_id, media_type, item_id, author_name, body, created_at
+     FROM cinenova_comments WHERE client_id = $1 AND media_type = $2 AND item_id = $3`,
+    [clientId, mediaType, itemId],
+  );
+  if (!existing.rowCount) return { created: false, comment: null };
+  const row = existing.rows[0];
+  return {
+    created: false, comment: {
+      client_id: row.client_id, media_type: row.media_type, item_id: row.item_id,
+      name: row.author_name, text: row.body, date: new Date(row.created_at).toISOString(),
+    },
+  };
 }
 
 // ---------- uploads ----------
@@ -151,6 +426,8 @@ function handlePoster(file) {
 const resolvePoster = (pasted, uploaded) => uploaded || (String(pasted || '').trim() || null);
 
 module.exports = {
-  trackVisit, analyticsSummary, recentVisits, visits, subscribe, latestUpdates, addUpdate,
+  initialize, trackVisit, analyticsSummary, recentVisits, visits, subscribe, latestUpdates, addUpdate,
+  listWatchlist, saveWatchlistItem, syncWatchlist, deleteWatchlistItem,
+  listWatchProgress, saveWatchProgress, syncWatchProgress, deleteWatchProgress, listComments, addComment,
   handleVideo, handlePoster, resolvePoster, fmtBytes,
 };

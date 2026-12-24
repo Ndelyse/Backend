@@ -18,7 +18,6 @@ const needGet = (ctx) => { if (ctx.method !== 'GET') throw new ApiError('Method 
 
 // ============ auth ============
 async function authRoute(ctx) {
-  auth.startSession(ctx);
   const action = str(param(ctx, 'action'));
   if (ctx.method === 'GET' && action === 'csrf') return ok({ csrf_token: auth.csrfToken(ctx) });
   if (ctx.method === 'GET' && (action === 'me' || action === '')) {
@@ -51,18 +50,23 @@ async function authRoute(ctx) {
     const cur = str(ctx.body.current_password), neu = str(ctx.body.new_password);
     const errors = [];
     if (!auth.validEmail(email)) errors.push('A valid email is required.');
+    if ([...name].length > 120) errors.push('Your name must be 120 characters or fewer.');
     if (neu !== '' && Buffer.byteLength(neu) < 8) errors.push('New password must be at least 8 characters.');
     if (neu !== '' && !auth.verifyPassword(cur, me.password_hash)) errors.push('Your current password is incorrect.');
-    const users = await auth.readUsers();
-    for (const u of users) if (Number(u.id) !== Number(me.id) && str(u.email).toLowerCase() === email.toLowerCase()) errors.push('That email is already used by another account.');
+    const emailOwner = await auth.findByEmail(email);
+    if (emailOwner && Number(emailOwner.id) !== Number(me.id)) errors.push('That email is already used by another account.');
     if (errors.length) throw new ApiError(errors.join(' '), 422, { errors });
-    let updated = me;
-    for (const u of users) if (Number(u.id) === Number(me.id)) {
-      u.name = name !== '' ? name : u.name; u.email = email;
-      if (neu !== '') u.password_hash = auth.hashPassword(neu);
-      updated = u; break;
+    let updated;
+    try {
+      updated = await auth.updateUser(me.id, {
+        name: name !== '' ? name : me.name,
+        email,
+        ...(neu !== '' ? { password_hash: auth.hashPassword(neu) } : {}),
+      });
+    } catch (error) {
+      if (error.code !== '23505') throw error;
+      throw new ApiError('That email is already used by another account.', 422);
     }
-    await auth.writeUsers(users);
     return ok({ user: auth.publicUser(updated) }, 'Your profile was updated.');
   }
   throw new ApiError('Unknown action.', 400);
@@ -299,6 +303,138 @@ async function watchRoute(ctx, req) {
   });
 }
 
+// ============ account media ============
+function parseJsonArray(value, label, maximum) {
+  let items = value;
+  if (typeof items === 'string') {
+    try { items = JSON.parse(items); }
+    catch { throw new ApiError(`${label} must be valid JSON.`, 422); }
+  }
+  if (!Array.isArray(items) || items.length > maximum) throw new ApiError(`${label} must be a list of at most ${maximum} items.`, 422);
+  return items;
+}
+function mediaTypeOf(value) {
+  const mediaType = str(value).toLowerCase();
+  if (!['movie', 'tv'].includes(mediaType)) throw new ApiError('Media type must be movie or tv.', 422);
+  return mediaType;
+}
+function normalizeMediaItem(value, { progress = false } = {}) {
+  const item = value && typeof value === 'object' ? value : {};
+  const media_type = mediaTypeOf(item.media_type);
+  const item_id = str(item.item_id ?? item.id).trim();
+  const title = str(item.title).trim();
+  const watch_url = str(item.watch_url).trim();
+  if (!item_id || item_id.length > 100) throw new ApiError('A valid title id is required.', 422);
+  if (!title || title.length > 255) throw new ApiError('Title must be between 1 and 255 characters.', 422);
+  if (str(item.poster_url).length > 2048 || watch_url.length > 2048) throw new ApiError('A media URL is too long.', 422);
+  const normalized = {
+    media_type, item_id, title,
+    poster_url: str(item.poster_url).trim() || null,
+    watch_url: watch_url || null,
+  };
+  if (progress) {
+    const position_seconds = Number(item.position_seconds ?? item.position);
+    const duration_seconds = Number(item.duration_seconds ?? item.duration);
+    const season_number = Number(item.season_number || 0);
+    const episode_number = Number(item.episode_number || 0);
+    if (!Number.isFinite(position_seconds) || position_seconds < 0
+      || !Number.isFinite(duration_seconds) || duration_seconds <= 0
+      || position_seconds > duration_seconds
+      || !Number.isSafeInteger(season_number) || season_number < 0
+      || !Number.isSafeInteger(episode_number) || episode_number < 0
+      || !normalized.watch_url) {
+      throw new ApiError('Playback progress is invalid.', 422);
+    }
+    Object.assign(normalized, { position_seconds, duration_seconds, season_number, episode_number });
+  }
+  return normalized;
+}
+
+async function watchlistRoute(ctx) {
+  const user = await auth.requireLogin(ctx);
+  if (ctx.method === 'GET') return ok({ items: await svc.listWatchlist(user.id) });
+  needPost(ctx); auth.requireCsrf(ctx);
+  const action = str(ctx.body.action || 'add');
+  if (action === 'sync') {
+    const items = parseJsonArray(ctx.body.items, 'Watchlist', 200).map((item) => normalizeMediaItem(item));
+    return ok({ items: await svc.syncWatchlist(user.id, items) });
+  }
+  if (action === 'add') {
+    let item = ctx.body.item;
+    if (typeof item === 'string') {
+      try { item = JSON.parse(item); } catch { throw new ApiError('Watchlist item must be valid JSON.', 422); }
+    }
+    return ok({ item: await svc.saveWatchlistItem(user.id, normalizeMediaItem(item)) });
+  }
+  if (action === 'remove') {
+    const media_type = mediaTypeOf(ctx.body.media_type);
+    const item_id = str(ctx.body.item_id).trim();
+    if (!item_id || item_id.length > 100) throw new ApiError('A valid title id is required.', 422);
+    if (!await svc.deleteWatchlistItem(user.id, media_type, item_id)) throw new ApiError('Watchlist item not found.', 404);
+    return { success: true };
+  }
+  throw new ApiError('Unknown action.', 400);
+}
+
+async function watchProgressRoute(ctx) {
+  const user = await auth.requireLogin(ctx);
+  if (ctx.method === 'GET') return ok({ items: await svc.listWatchProgress(user.id) });
+  needPost(ctx); auth.requireCsrf(ctx);
+  const action = str(ctx.body.action || 'save');
+  if (action === 'sync') {
+    const items = parseJsonArray(ctx.body.items, 'Playback progress', 100)
+      .map((item) => normalizeMediaItem(item, { progress: true }));
+    return ok({ items: await svc.syncWatchProgress(user.id, items) });
+  }
+  if (action === 'save') {
+    let item = ctx.body.progress;
+    if (typeof item === 'string') {
+      try { item = JSON.parse(item); } catch { throw new ApiError('Playback progress must be valid JSON.', 422); }
+    }
+    const progress = normalizeMediaItem(item, { progress: true });
+    if (progress.duration_seconds - progress.position_seconds < 10
+      || progress.position_seconds / progress.duration_seconds >= 0.95) {
+      await svc.deleteWatchProgress(user.id, progress.media_type, progress.item_id, progress.season_number, progress.episode_number);
+      return ok({ completed: true });
+    }
+    return ok({ progress: await svc.saveWatchProgress(user.id, progress) });
+  }
+  if (action === 'complete') {
+    const media_type = mediaTypeOf(ctx.body.media_type);
+    const item_id = str(ctx.body.item_id).trim();
+    const season_number = Math.max(0, num(ctx.body.season_number));
+    const episode_number = Math.max(0, num(ctx.body.episode_number));
+    if (!item_id || item_id.length > 100) throw new ApiError('A valid title id is required.', 422);
+    await svc.deleteWatchProgress(user.id, media_type, item_id, season_number, episode_number);
+    return { success: true };
+  }
+  throw new ApiError('Unknown action.', 400);
+}
+
+async function commentsRoute(ctx) {
+  const media_type = mediaTypeOf(ctx.method === 'GET' ? ctx.query.type : ctx.body.type);
+  const item_id = str(ctx.method === 'GET' ? ctx.query.id : ctx.body.id).trim();
+  if (!item_id || item_id.length > 100) throw new ApiError('A valid title id is required.', 422);
+  if (ctx.method === 'GET') return ok({ comments: await svc.listComments(media_type, item_id) });
+  needPost(ctx); auth.requireCsrf(ctx);
+  const user = await auth.currentUser(ctx);
+  const comments = parseJsonArray(ctx.body.comments, 'Comments', 100);
+  for (const comment of comments) {
+    const name = str(comment && comment.name).trim() || 'Guest';
+    const text = str(comment && comment.text).trim();
+    const clientId = str(comment && comment.client_id).trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientId)) {
+      throw new ApiError('A comment id is invalid.', 422);
+    }
+    if (!text || [...text].length > 600 || [...name].length > 40) {
+      throw new ApiError('Comments must have a name of at most 40 characters and text of 1–600 characters.', 422);
+    }
+    const result = await svc.addComment({ clientId, userId: user ? user.id : null, mediaType: media_type, itemId: item_id, name, text });
+    if (!result.comment) throw new ApiError('A comment id is already in use for another title.', 409);
+  }
+  return ok({ comments: await svc.listComments(media_type, item_id) });
+}
+
 // ============ updates / newsletter / track ============
 async function updatesRoute(ctx) {
   if (ctx.method === 'GET') return ok({ updates: await svc.latestUpdates(num(ctx.query.limit ?? 5) || 5) });
@@ -426,20 +562,20 @@ async function adminUsers(ctx) {
   const action = str(param(ctx, 'action'));
   if (ctx.method === 'GET') return ok({ users: (await auth.readUsers()).map(({ password_hash, ...u }) => u) });
   needPost(ctx); auth.requireCsrf(ctx);
-  const users = await auth.readUsers(), id = num(ctx.body.id);
+  const id = num(ctx.body.id);
   if (action === 'update') {
     if (id === Number(me.id) && ctx.body.role !== 'admin') throw new ApiError('You cannot remove your own admin role.', 422);
-    const u = users.find((x) => Number(x.id) === id);
-    if (!u) throw new ApiError('User not found.', 404);
-    if (['user', 'admin'].includes(ctx.body.role)) u.role = ctx.body.role;
-    if (ctx.body.plan !== undefined && str(ctx.body.plan).trim() !== '') u.plan = str(ctx.body.plan).trim();
-    if (['active', 'suspended'].includes(ctx.body.status)) u.status = ctx.body.status;
-    await auth.writeUsers(users);
+    const changes = {};
+    if (['user', 'admin'].includes(ctx.body.role)) changes.role = ctx.body.role;
+    if (ctx.body.plan !== undefined && str(ctx.body.plan).trim() !== '') changes.plan = str(ctx.body.plan).trim();
+    if (['active', 'suspended'].includes(ctx.body.status)) changes.status = ctx.body.status;
+    const updated = await auth.updateUser(id, changes);
+    if (!updated) throw new ApiError('User not found.', 404);
     return { success: true, message: 'User updated.' };
   }
   if (action === 'delete') {
     if (id === Number(me.id)) throw new ApiError('You cannot delete your own account.', 422);
-    await auth.writeUsers(users.filter((u) => Number(u.id) !== id));
+    if (!await auth.deleteUser(id)) throw new ApiError('User not found.', 404);
     return { success: true, message: 'User removed.' };
   }
   throw new ApiError('Unknown action.', 400);
@@ -545,7 +681,8 @@ async function adminMovies(ctx) {
 
 module.exports = {
   'auth': authRoute, 'catalog': catalogRoute, 'watch': watchRoute, 'updates': updatesRoute,
-  'newsletter': newsletterRoute, 'track': trackRoute,
+  'newsletter': newsletterRoute, 'track': trackRoute, 'watchlist': watchlistRoute,
+  'watch-progress': watchProgressRoute, 'comments': commentsRoute,
   'admin/dashboard': adminDashboard, 'admin/categories': adminCategories, 'admin/countries': adminCountries,
   'admin/settings': adminSettings, 'admin/users': adminUsers, 'admin/upload': adminUpload, 'admin/movies': adminMovies,
 };
