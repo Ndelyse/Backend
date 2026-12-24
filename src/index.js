@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { env, ROOT } = require('./env');
 const store = require('./store');
+const { pool } = require('./database');
 const { parseCookies, parseRequest, sendJson, ApiError } = require('./http');
 const auth = require('./auth');
 const routes = require('./routes');
@@ -90,5 +91,22 @@ server.requestTimeout = 0; // allow multi-GB video uploads
 server.headersTimeout = 60000;
 
 const PORT = Number(env('PORT', 3000));
-if (require.main === module) server.listen(PORT, () => console.log(`CineNova running on http://localhost:${PORT}`));
+async function start() {
+  await store.initialize();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(PORT, resolve);
+  });
+  console.log(`CineNova running on http://localhost:${PORT}`);
+  return server;
+}
+
+if (require.main === module) {
+  start().catch(async (error) => {
+    console.error('CineNova startup failed:', error);
+    await pool.end();
+    process.exitCode = 1;
+  });
+}
+server.start = start;
 module.exports = server;

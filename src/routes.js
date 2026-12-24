@@ -22,7 +22,7 @@ async function authRoute(ctx) {
   const action = str(param(ctx, 'action'));
   if (ctx.method === 'GET' && action === 'csrf') return ok({ csrf_token: auth.csrfToken(ctx) });
   if (ctx.method === 'GET' && (action === 'me' || action === '')) {
-    const u = auth.currentUser(ctx);
+    const u = await auth.currentUser(ctx);
     return ok({ authenticated: u !== null, user: u ? auth.publicUser(u) : null });
   }
   needPost(ctx);
@@ -33,27 +33,27 @@ async function authRoute(ctx) {
     if (remaining > 0) throw new ApiError(`Too many failed attempts. Try again in ${remaining}s.`, 429);
     const username = str(ctx.body.username).trim(), password = str(ctx.body.password);
     if (!username || !password) throw new ApiError('Username and password are required.', 422);
-    const user = auth.attemptLogin(ctx, username, password);
+    const user = await auth.attemptLogin(ctx, username, password);
     if (!user) throw new ApiError('Invalid username or password.', 401);
     return ok({ user: auth.publicUser(user), return_url: auth.safeReturnUrl(ctx.body.return_url) }, 'Welcome back!');
   }
   if (action === 'signup') {
     if (str(ctx.body.password) !== str(ctx.body.confirm_password)) throw new ApiError('Passwords do not match.', 422);
-    const r = auth.register(str(ctx.body.username), str(ctx.body.email), str(ctx.body.password));
+    const r = await auth.register(str(ctx.body.username), str(ctx.body.email), str(ctx.body.password));
     if (!r.ok) throw new ApiError(r.errors.join(' '), 422, { errors: r.errors });
     auth.loginRecord(ctx, r.user);
     return ok({ user: auth.publicUser(r.user) }, 'Account created — welcome to CineNova!');
   }
   if (action === 'logout') { auth.destroySession(ctx); return { success: true, message: 'Logged out.' }; }
   if (action === 'update_profile') {
-    const me = auth.requireLogin(ctx);
+    const me = await auth.requireLogin(ctx);
     const name = str(ctx.body.name).trim(), email = str(ctx.body.email).trim();
     const cur = str(ctx.body.current_password), neu = str(ctx.body.new_password);
     const errors = [];
     if (!auth.validEmail(email)) errors.push('A valid email is required.');
     if (neu !== '' && Buffer.byteLength(neu) < 8) errors.push('New password must be at least 8 characters.');
     if (neu !== '' && !auth.verifyPassword(cur, me.password_hash)) errors.push('Your current password is incorrect.');
-    const users = auth.readUsers();
+    const users = await auth.readUsers();
     for (const u of users) if (Number(u.id) !== Number(me.id) && str(u.email).toLowerCase() === email.toLowerCase()) errors.push('That email is already used by another account.');
     if (errors.length) throw new ApiError(errors.join(' '), 422, { errors });
     let updated = me;
@@ -62,7 +62,7 @@ async function authRoute(ctx) {
       if (neu !== '') u.password_hash = auth.hashPassword(neu);
       updated = u; break;
     }
-    auth.writeUsers(users);
+    await auth.writeUsers(users);
     return ok({ user: auth.publicUser(updated) }, 'Your profile was updated.');
   }
   throw new ApiError('Unknown action.', 400);
@@ -88,7 +88,7 @@ async function splitCatalogAvailability(items, mediaType) {
       const index = next++;
       const item = items[index];
       const id = num(item.id);
-      const entry = cat.findEmbedCatalogEntry(id, mediaType);
+      const entry = await cat.findEmbedCatalogEntry(id, mediaType);
       const curatedSources = entry && entry.episodes
         ? Object.values(entry.episodes).some((url) => str(url).trim())
         : false;
@@ -184,7 +184,7 @@ async function watchRoute(ctx, req) {
   needGet(ctx);
   const id = num(ctx.query.id);
   const mediaType = ctx.query.type === 'tv' ? 'tv' : 'movie';
-  const entry = cat.findEmbedCatalogEntry(id, mediaType);
+  const entry = await cat.findEmbedCatalogEntry(id, mediaType);
   const isLocal = !!entry && (entry.source || 'tmdb') === 'local';
 
   let details = await t.getTitleDetails(id, mediaType);
@@ -193,7 +193,7 @@ async function watchRoute(ctx, req) {
     if (!details.id || str(details.overview).includes('Details for this title will appear here')) details = local;
   }
   const title = t.titleOf(details);
-  svc.trackVisit(req, `watch:${mediaType}:${id}:${title}`);
+  await svc.trackVisit(req, `watch:${mediaType}:${id}:${title}`);
 
   const season = ctx.query.season !== undefined ? Math.max(1, num(ctx.query.season)) : 1;
   const episodeNum = ctx.query.episode !== undefined ? Math.max(1, num(ctx.query.episode)) : 1;
@@ -301,9 +301,9 @@ async function watchRoute(ctx, req) {
 
 // ============ updates / newsletter / track ============
 async function updatesRoute(ctx) {
-  if (ctx.method === 'GET') return ok({ updates: svc.latestUpdates(num(ctx.query.limit ?? 5) || 5) });
+  if (ctx.method === 'GET') return ok({ updates: await svc.latestUpdates(num(ctx.query.limit ?? 5) || 5) });
   needPost(ctx);
-  auth.requireAdmin(ctx); auth.requireCsrf(ctx);
+  await auth.requireAdmin(ctx); auth.requireCsrf(ctx);
   const message = str(ctx.body.message).trim();
   if (!message) throw new ApiError('Please enter an update message.', 422);
   if ([...message].length > 300) throw new ApiError('Update message must be 300 characters or fewer.', 422);
@@ -320,12 +320,12 @@ async function newsletterRoute(ctx) {
   if (last > 0 && now - last < 3) throw new ApiError('Please wait a moment and try again.', 429);
   ctx.session.newsletter_last_submit = now;
   try {
-    const r = svc.subscribe(email);
+    const r = await svc.subscribe(email);
     return { success: true, data: { subscribed: true, already_subscribed: !r.created },
       message: r.created ? 'You are subscribed to CineNova movie updates.' : 'This email is already subscribed to CineNova updates.' };
   } catch { throw new ApiError('Could not save your subscription. Please try again.', 500); }
 }
-async function trackRoute(ctx, req) { needPost(ctx); svc.trackVisit(req, str(ctx.body.path || '/').slice(0, 200)); return { success: true }; }
+async function trackRoute(ctx, req) { needPost(ctx); await svc.trackVisit(req, str(ctx.body.path || '/').slice(0, 200)); return { success: true }; }
 
 // ============ admin ============
 const SITE = { site_name: 'CineNova', tagline: 'Stream the Future of Entertainment',
@@ -333,21 +333,21 @@ const SITE = { site_name: 'CineNova', tagline: 'Stream the Future of Entertainme
   maintenance_mode: false, contact_email: 'support@cinenova.example', tmdb_enabled: true };
 
 async function adminDashboard(ctx) {
-  auth.requireAdmin(ctx); needGet(ctx);
+  await auth.requireAdmin(ctx); needGet(ctx);
   const view = str(ctx.query.view || 'summary');
   if (view === 'summary') {
-    const catalog = store.readCatalog(), all = svc.visits(), today = new Date().toISOString().slice(0, 10);
+    const catalog = await store.readCatalog(), all = await svc.visits(), today = new Date().toISOString().slice(0, 10);
     let movies = 0, series = 0;
     for (const e of catalog.values()) (e.media_type || 'movie') === 'tv' ? series++ : movies++;
     return ok({
-      total_titles: catalog.size, movie_count: movies, series_count: series, total_users: auth.readUsers().length,
-      total_categories: store.readJson('categories.json', []).length, total_countries: store.readJson('countries.json', []).length,
+      total_titles: catalog.size, movie_count: movies, series_count: series, total_users: (await auth.readUsers()).length,
+      total_categories: (await store.readJson('categories.json', [])).length, total_countries: (await store.readJson('countries.json', [])).length,
       visits_today: all.filter((v) => str(v.timestamp).startsWith(today)).length, visits_total: all.length,
       recent_titles: [...catalog].map(([slug, e]) => ({ slug, title: e.title || 'Untitled', media_type: e.media_type || 'movie' })).reverse().slice(0, 8),
     });
   }
-  if (view === 'analytics') return ok(svc.analyticsSummary(Math.max(1, Math.min(365, num(ctx.query.days ?? 30) || 30))));
-  if (view === 'visitors') return ok({ visits: svc.recentVisits(Math.max(1, Math.min(500, num(ctx.query.limit ?? 100) || 100))) });
+  if (view === 'analytics') return ok(await svc.analyticsSummary(Math.max(1, Math.min(365, num(ctx.query.days ?? 30) || 30))));
+  if (view === 'visitors') return ok({ visits: await svc.recentVisits(Math.max(1, Math.min(500, num(ctx.query.limit ?? 100) || 100))) });
   if (view === 'system') {
     const fs = require('fs');
     const writable = (p) => { try { fs.mkdirSync(p, { recursive: true }); fs.accessSync(p, fs.constants.W_OK); return true; } catch { return false; } };
@@ -366,17 +366,17 @@ async function adminDashboard(ctx) {
 
 function simpleListRoute(file, listKey, label, extra) {
   return async (ctx) => {
-    auth.requireAdmin(ctx);
+    await auth.requireAdmin(ctx);
     const action = str(param(ctx, 'action'));
-    if (ctx.method === 'GET') return ok({ [listKey]: store.readJson(file, []) });
+    if (ctx.method === 'GET') return ok({ [listKey]: await store.readJson(file, []) });
     needPost(ctx); auth.requireCsrf(ctx);
-    let rows = store.readJson(file, []);
+    let rows = await store.readJson(file, []);
     const nm = str(ctx.body.name).trim();
     if (action === 'create') {
       if (!nm) throw new ApiError(`${label} name is required.`, 422);
       if (rows.some((c) => str(c.name).toLowerCase() === nm.toLowerCase())) throw new ApiError(`That ${label.toLowerCase()} already exists.`, 422);
       const item = extra.make(rows, nm, ctx);
-      rows.push(item); store.writeJson(file, rows);
+      rows.push(item); await store.writeJson(file, rows);
       return ok({ [extra.single]: item }, `${label} added.`);
     }
     if (action === 'update') {
@@ -384,17 +384,17 @@ function simpleListRoute(file, listKey, label, extra) {
       if (!nm) throw new ApiError(`${label} name is required.`, 422);
       const row = rows.find((c) => Number(c.id) === id);
       if (!row) throw new ApiError(`${label} not found.`, 404);
-      const old = row.name; extra.apply(row, nm, ctx); store.writeJson(file, rows);
+      const old = row.name; extra.apply(row, nm, ctx); await store.writeJson(file, rows);
       if (old !== nm) {
-        const catalog = store.readCatalog();
+        const catalog = await store.readCatalog();
         for (const e of catalog.values()) if ((e[extra.field] || '') === old) e[extra.field] = nm;
-        store.writeCatalog(catalog);
+        await store.writeCatalog(catalog);
       }
       return { success: true, message: `${label} updated.` };
     }
     if (action === 'delete') {
       const id = num(ctx.body.id);
-      store.writeJson(file, rows.filter((c) => Number(c.id) !== id));
+      await store.writeJson(file, rows.filter((c) => Number(c.id) !== id));
       return { success: true, message: `${label} removed.` };
     }
     throw new ApiError('Unknown action.', 400);
@@ -412,21 +412,21 @@ const adminCountries = simpleListRoute('countries.json', 'countries', 'Country',
 });
 
 async function adminSettings(ctx) {
-  if (ctx.method === 'GET') return ok({ settings: { ...SITE, ...store.readJson('settings.json', {}) } });
-  needPost(ctx); auth.requireAdmin(ctx); auth.requireCsrf(ctx);
-  const s = { ...SITE, ...store.readJson('settings.json', {}) };
+  if (ctx.method === 'GET') return ok({ settings: { ...SITE, ...await store.readJson('settings.json', {}) } });
+  needPost(ctx); await auth.requireAdmin(ctx); auth.requireCsrf(ctx);
+  const s = { ...SITE, ...await store.readJson('settings.json', {}) };
   for (const f of ['site_name', 'tagline', 'description', 'contact_email']) if (ctx.body[f] !== undefined) s[f] = str(ctx.body[f]).trim();
   for (const f of ['maintenance_mode', 'tmdb_enabled']) if (ctx.body[f] !== undefined) s[f] = ['1', 'true', 'on', true].includes(ctx.body[f]);
-  store.writeJson('settings.json', s);
+  await store.writeJson('settings.json', s);
   return ok({ settings: s }, 'Settings saved.');
 }
 
 async function adminUsers(ctx) {
-  const me = auth.requireAdmin(ctx);
+  const me = await auth.requireAdmin(ctx);
   const action = str(param(ctx, 'action'));
-  if (ctx.method === 'GET') return ok({ users: auth.readUsers().map(({ password_hash, ...u }) => u) });
+  if (ctx.method === 'GET') return ok({ users: (await auth.readUsers()).map(({ password_hash, ...u }) => u) });
   needPost(ctx); auth.requireCsrf(ctx);
-  const users = auth.readUsers(), id = num(ctx.body.id);
+  const users = await auth.readUsers(), id = num(ctx.body.id);
   if (action === 'update') {
     if (id === Number(me.id) && ctx.body.role !== 'admin') throw new ApiError('You cannot remove your own admin role.', 422);
     const u = users.find((x) => Number(x.id) === id);
@@ -434,19 +434,19 @@ async function adminUsers(ctx) {
     if (['user', 'admin'].includes(ctx.body.role)) u.role = ctx.body.role;
     if (ctx.body.plan !== undefined && str(ctx.body.plan).trim() !== '') u.plan = str(ctx.body.plan).trim();
     if (['active', 'suspended'].includes(ctx.body.status)) u.status = ctx.body.status;
-    auth.writeUsers(users);
+    await auth.writeUsers(users);
     return { success: true, message: 'User updated.' };
   }
   if (action === 'delete') {
     if (id === Number(me.id)) throw new ApiError('You cannot delete your own account.', 422);
-    auth.writeUsers(users.filter((u) => Number(u.id) !== id));
+    await auth.writeUsers(users.filter((u) => Number(u.id) !== id));
     return { success: true, message: 'User removed.' };
   }
   throw new ApiError('Unknown action.', 400);
 }
 
 async function adminUpload(ctx) {
-  auth.requireAdmin(ctx); needPost(ctx); auth.requireCsrf(ctx);
+  await auth.requireAdmin(ctx); needPost(ctx); auth.requireCsrf(ctx);
   const kind = str(ctx.body.kind || 'video');
   if (!ctx.files.file) throw new ApiError('No file was uploaded.', 422);
   const r = kind === 'poster' ? svc.handlePoster(ctx.files.file) : await svc.handleVideo(ctx.files.file);
@@ -456,9 +456,9 @@ async function adminUpload(ctx) {
 }
 
 async function adminMovies(ctx) {
-  auth.requireAdmin(ctx);
+  await auth.requireAdmin(ctx);
   const action = str(param(ctx, 'action'));
-  const catalog = store.readCatalog();
+  const catalog = await store.readCatalog();
   if (ctx.method === 'GET') {
     const slug = str(ctx.query.slug);
     if (slug) {
@@ -504,7 +504,7 @@ async function adminMovies(ctx) {
     if (!entry.tmdb_id && entry.source === 'local') entry.tmdb_id = store.syntheticId(store.slugify(entry.title));
     let slug = store.slugify(entry.title);
     if (catalog.has(slug)) slug += '-' + require('crypto').randomBytes(2).toString('hex');
-    catalog.set(slug, entry); store.writeCatalog(catalog);
+    catalog.set(slug, entry); await store.writeCatalog(catalog);
     try { await svc.addUpdate(`New ${entry.media_type === 'tv' ? 'series' : 'movie'} added: ${entry.title}`, slug, entry.title); } catch { /* never block publishing */ }
     return ok({ slug }, 'Title added to the catalog.');
   }
@@ -516,7 +516,7 @@ async function adminMovies(ctx) {
     const entry = form.entry, old = catalog.get(slug);
     if (!entry.tmdb_id) entry.tmdb_id = old.tmdb_id || store.syntheticId(slug);
     if (!entry.poster_url) entry.poster_url = old.poster_url || null;
-    catalog.set(slug, entry); store.writeCatalog(catalog);
+    catalog.set(slug, entry); await store.writeCatalog(catalog);
     return { success: true, message: 'Title updated.' };
   }
   if (action === 'duplicate') {
@@ -530,14 +530,14 @@ async function adminMovies(ctx) {
     if ((copy.source || 'tmdb') === 'local') copy.tmdb_id = store.syntheticId(newSlug);
     const rebuilt = new Map();
     for (const [k, v] of catalog) { rebuilt.set(k, v); if (k === slug) rebuilt.set(newSlug, copy); }
-    store.writeCatalog(rebuilt);
+    await store.writeCatalog(rebuilt);
     return ok({ slug: newSlug, title: copy.title }, 'Title duplicated.');
   }
-  if (action === 'delete') { catalog.delete(str(ctx.body.slug)); store.writeCatalog(catalog); return { success: true, message: 'Title removed from the catalog.' }; }
+  if (action === 'delete') { catalog.delete(str(ctx.body.slug)); await store.writeCatalog(catalog); return { success: true, message: 'Title removed from the catalog.' }; }
   if (action === 'toggle_vidsrc') {
     const slug = str(ctx.body.slug);
     if (!catalog.has(slug)) throw new ApiError('Title not found.', 404);
-    const e = catalog.get(slug); e.use_vidsrc = !e.use_vidsrc; store.writeCatalog(catalog);
+    const e = catalog.get(slug); e.use_vidsrc = !e.use_vidsrc; await store.writeCatalog(catalog);
     return ok({ use_vidsrc: e.use_vidsrc }, 'Updated.');
   }
   throw new ApiError('Unknown action.', 400);

@@ -12,8 +12,8 @@ const MAX_ROWS = 5000;
 const guessDevice = (ua) => { ua = ua.toLowerCase(); if (ua.includes('ipad') || ua.includes('tablet')) return 'Tablet'; if (ua.includes('mobi') || ua.includes('android') || ua.includes('iphone')) return 'Mobile'; return ua === '' ? 'Unknown' : 'Desktop'; };
 const guessBrowser = (ua) => { ua = ua.toLowerCase(); if (ua.includes('edg/')) return 'Edge'; if (ua.includes('chrome/') && !ua.includes('chromium')) return 'Chrome'; if (ua.includes('firefox/')) return 'Firefox'; if (ua.includes('safari/') && !ua.includes('chrome')) return 'Safari'; return ua === '' ? 'Unknown' : 'Other'; };
 
-function trackVisit(req, visitPath) {
-  const rows = store.readJson('visits.json', []);
+async function trackVisit(req, visitPath) {
+  const rows = await store.readJson('visits.json', []);
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   const ua = String(req.headers['user-agent'] || '');
   let ref = null;
@@ -23,11 +23,11 @@ function trackVisit(req, visitPath) {
     ip_hash: ip ? crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16) : null,
     device: guessDevice(ua), browser: guessBrowser(ua), referrer: ref, timestamp: store.isoDate(),
   });
-  store.writeJson('visits.json', rows.length > MAX_ROWS ? rows.slice(-MAX_ROWS) : rows);
+  await store.writeJson('visits.json', rows.length > MAX_ROWS ? rows.slice(-MAX_ROWS) : rows);
 }
 const visits = () => store.readJson('visits.json', []);
-function analyticsSummary(days = 30) {
-  const rows = visits(), cutoff = Date.now() - days * 864e5;
+async function analyticsSummary(days = 30) {
+  const rows = await visits(), cutoff = Date.now() - days * 864e5;
   const byDay = {}, byDevice = {}, byPath = {}; let total = 0;
   for (const r of rows) {
     const ts = Date.parse(r.timestamp || '');
@@ -45,18 +45,18 @@ function analyticsSummary(days = 30) {
     unique_ip_hashes: new Set(rows.map((r) => r.ip_hash).filter(Boolean)).size,
   };
 }
-const recentVisits = (limit = 100) => visits().slice().reverse().slice(0, limit);
+const recentVisits = async (limit = 100) => (await visits()).slice().reverse().slice(0, limit);
 
 // ---------- newsletter ----------
 const SUBS = 'subscribers.json';
-function subscribe(email) {
+async function subscribe(email) {
   email = String(email).trim().toLowerCase();
-  const rows = store.readJson(SUBS, []);
+  const rows = await store.readJson(SUBS, []);
   const ex = rows.find((r) => String(r.email || '').toLowerCase() === email && (r.status || 'active') === 'active');
   if (ex) return { created: false, subscriber: ex };
   const item = { id: store.nextId(rows), email, status: 'active', subscribed_at: store.isoDate(), last_sent_at: null };
   rows.unshift(item);
-  if (!store.writeJson(SUBS, rows.slice(0, 10000))) throw new Error('Could not save your subscription.');
+  await store.writeJson(SUBS, rows.slice(0, 10000));
   return { created: true, subscriber: item };
 }
 const mailFrom = () => { const f = String(env('MAIL_FROM', '') || '').trim(); return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f) ? f : 'noreply@cinenova.example'; };
@@ -74,7 +74,7 @@ function sendMail(to, subject, body) {
   });
 }
 async function sendUpdate(update) {
-  const rows = store.readJson(SUBS, []);
+  const rows = await store.readJson(SUBS, []);
   const active = rows.filter((r) => (r.status || 'active') === 'active' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(r.email || '').trim()));
   let body = 'CineNova — New Movie Update\n\n';
   if (update.movie_title) body += `Movie: ${update.movie_title}\n\n`;
@@ -83,21 +83,21 @@ async function sendUpdate(update) {
   for (const s of active) (await sendMail(s.email, 'New Movie Update — CineNova', body)) ? sent++ : failed++;
   if (sent > 0) {
     const set = new Set(active.map((s) => s.email.toLowerCase())), now = store.isoDate();
-    store.writeJson(SUBS, store.readJson(SUBS, []).map((r) => (set.has(String(r.email || '').toLowerCase()) ? { ...r, last_sent_at: now } : r)));
+    await store.writeJson(SUBS, (await store.readJson(SUBS, [])).map((r) => (set.has(String(r.email || '').toLowerCase()) ? { ...r, last_sent_at: now } : r)));
   }
   return { recipients: active.length, sent, failed, mail_configured: String(env('MAIL_FROM', '') || '').trim() !== '' };
 }
 
 // ---------- updates ----------
-function latestUpdates(limit = 5) {
-  const rows = store.readJson('updates.json', []).slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+async function latestUpdates(limit = 5) {
+  const rows = (await store.readJson('updates.json', [])).slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
   return rows.slice(0, Math.max(1, Math.min(limit, 20)));
 }
 async function addUpdate(message, movieSlug = null, movieTitle = null) {
-  const rows = store.readJson('updates.json', []);
+  const rows = await store.readJson('updates.json', []);
   const item = { id: store.nextId(rows), message: message.trim(), movie_slug: movieSlug, movie_title: movieTitle, created_at: store.isoDate() };
   rows.unshift(item);
-  if (!store.writeJson('updates.json', rows.slice(0, 100))) throw new Error('Could not save the update.');
+  await store.writeJson('updates.json', rows.slice(0, 100));
   try { item.delivery = await sendUpdate(item); }
   catch (e) { item.delivery = { recipients: 0, sent: 0, failed: 0, mail_configured: false, error: e.message }; }
   return item;

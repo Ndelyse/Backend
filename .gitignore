@@ -5,3 +5,4 @@ server/uploads/videos/*
 server/uploads/posters/*
 !server/uploads/**/.gitkeep
 server/storage/cache/*.json
+.env 

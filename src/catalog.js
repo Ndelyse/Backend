@@ -3,20 +3,20 @@
 const store = require('./store');
 const t = require('./tmdb');
 
-function loadEmbedCatalog() { return store.readCatalog(); }
+const loadEmbedCatalog = () => store.readCatalog();
 
-function findEmbedCatalogEntry(tmdbId, mediaType) {
+async function findEmbedCatalogEntry(tmdbId, mediaType) {
   const want = (mediaType === 'tv' ? 'tv' : 'movie') + ':' + tmdbId;
   let found = null;
-  for (const [slug, e] of loadEmbedCatalog()) {
+  for (const [slug, e] of await loadEmbedCatalog()) {
     if ((e.media_type || 'movie') + ':' + (parseInt(e.tmdb_id || 0, 10) || 0) === want) found = { ...e, slug }; // last wins, like PHP index
   }
   return found;
 }
 
-function getAgasobanuyeData() {
+async function getAgasobanuyeData() {
   const grouped = new Map();
-  for (const [slug, e] of loadEmbedCatalog()) {
+  for (const [slug, e] of await loadEmbedCatalog()) {
     const g = e.genre || 'Other';
     if (!grouped.has(g)) grouped.set(g, []);
     grouped.get(g).push({ ...e, slug });
@@ -75,7 +75,7 @@ async function enrichCuratedMovie(movie) {
 
 async function getAgasobanuyeMovies() {
   const out = [];
-  for (const [genre, movies] of getAgasobanuyeData()) {
+  for (const [genre, movies] of await getAgasobanuyeData()) {
     out.push([genre, await Promise.all(movies.map(enrichCuratedMovie))]);
   }
   return out; // ordered [genre, items[]]

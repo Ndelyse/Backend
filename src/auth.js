@@ -32,31 +32,31 @@ function verifyPassword(pw, hash) {
 }
 
 // ---------- users ----------
-const readUsers = () => { const u = store.readJson('users.json', []); return Array.isArray(u) ? u : []; };
+const readUsers = async () => { const u = await store.readJson('users.json', []); return Array.isArray(u) ? u : []; };
 const writeUsers = (u) => store.writeJson('users.json', u);
-const findByUsername = (n) => readUsers().find((u) => String(u.username || '').toLowerCase() === String(n).toLowerCase()) || null;
-const findByEmail = (e) => readUsers().find((u) => String(u.email || '').toLowerCase() === String(e).toLowerCase()) || null;
-const findById = (id) => readUsers().find((u) => Number(u.id) === Number(id)) || null;
+const findByUsername = async (n) => (await readUsers()).find((u) => String(u.username || '').toLowerCase() === String(n).toLowerCase()) || null;
+const findByEmail = async (e) => (await readUsers()).find((u) => String(u.email || '').toLowerCase() === String(e).toLowerCase()) || null;
+const findById = async (id) => (await readUsers()).find((u) => Number(u.id) === Number(id)) || null;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const validEmail = (e) => EMAIL_RE.test(String(e)) && String(e).length <= 254;
 
-function register(username, email, password) {
+async function register(username, email, password) {
   username = String(username).trim(); email = String(email).trim();
   const errors = [];
   if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) errors.push('Username must be 3–20 characters: letters, numbers, and underscores only.');
   if (!validEmail(email)) errors.push('Please enter a valid email address.');
   if (Buffer.byteLength(password) < 8) errors.push('Password must be at least 8 characters long.');
-  if (!errors.length && findByUsername(username)) errors.push('That username is already taken.');
-  if (!errors.length && findByEmail(email)) errors.push('An account with that email already exists.');
+  if (!errors.length && await findByUsername(username)) errors.push('That username is already taken.');
+  if (!errors.length && await findByEmail(email)) errors.push('An account with that email already exists.');
   if (errors.length) return { ok: false, errors };
-  const users = readUsers();
+  const users = await readUsers();
   const user = {
     id: users.reduce((m, u) => Math.max(m, Number(u.id) || 0), 0) + 1,
     username, name: username, email, password_hash: hashPassword(password),
     role: 'user', plan: 'Free', status: 'active', joined: new Date().toISOString().slice(0, 10),
   };
-  users.push(user); writeUsers(users);
+  users.push(user); await writeUsers(users);
   return { ok: true, user };
 }
 
@@ -99,12 +99,12 @@ function destroySession(ctx) {
 
 const now = () => Math.floor(Date.now() / 1000);
 
-function currentUser(ctx) {
+async function currentUser(ctx) {
   const s = startSession(ctx);
   if (!s.user_id) return null;
   if (s.last_seen > 0 && now() - s.last_seen > IDLE_TIMEOUT) { destroySession(ctx); return null; }
   s.last_seen = now();
-  const user = findById(s.user_id);
+  const user = await findById(s.user_id);
   if (!user || (user.status || 'active') !== 'active') { destroySession(ctx); return null; }
   return user;
 }
@@ -113,8 +113,8 @@ function loginRecord(ctx, user) {
   ctx.session.user_id = Number(user.id); ctx.session.user_role = user.role || 'user'; ctx.session.last_seen = now();
 }
 function lockoutRemaining(ctx) { const s = startSession(ctx); return s.lockout_until > now() ? s.lockout_until - now() : 0; }
-function attemptLogin(ctx, username, password) {
-  const user = findByUsername(String(username).trim());
+async function attemptLogin(ctx, username, password) {
+  const user = await findByUsername(String(username).trim());
   if (user && (user.status || 'active') === 'active' && verifyPassword(password, user.password_hash)) {
     loginRecord(ctx, user);
     delete ctx.session.failed_attempts; delete ctx.session.lockout_until;
@@ -137,8 +137,8 @@ function safeReturnUrl(url) {
 }
 
 // ---------- guards ----------
-function requireLogin(ctx) { const u = currentUser(ctx); if (!u) throw new ApiError('Authentication required.', 401); return u; }
-function requireAdmin(ctx) { const u = requireLogin(ctx); if ((u.role || 'user') !== 'admin') throw new ApiError('Admin access required.', 403); return u; }
+async function requireLogin(ctx) { const u = await currentUser(ctx); if (!u) throw new ApiError('Authentication required.', 401); return u; }
+async function requireAdmin(ctx) { const u = await requireLogin(ctx); if ((u.role || 'user') !== 'admin') throw new ApiError('Admin access required.', 403); return u; }
 function requireCsrf(ctx) {
   const token = ctx.body.csrf_token || ctx.req.headers['x-csrf-token'] || '';
   if (!csrfValid(ctx, String(token))) throw new ApiError('Invalid or missing CSRF token.', 419);
