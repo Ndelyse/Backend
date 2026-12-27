@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS cinenova_users (
     username varchar(20) NOT NULL,
     name varchar(120) NOT NULL,
     email varchar(254) NOT NULL,
-    password_hash text NOT NULL,
+    password_hash text,
+    google_sub text,
+    avatar_url text,
     role text NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
     plan text NOT NULL DEFAULT 'Free',
     status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
@@ -25,10 +27,16 @@ CREATE TABLE IF NOT EXISTS cinenova_users (
     CONSTRAINT cinenova_users_email_format CHECK (position('@' IN email) > 1)
 );
 
+ALTER TABLE cinenova_users ALTER COLUMN password_hash DROP NOT NULL;
+ALTER TABLE cinenova_users ADD COLUMN IF NOT EXISTS google_sub text;
+ALTER TABLE cinenova_users ADD COLUMN IF NOT EXISTS avatar_url text;
+
 CREATE UNIQUE INDEX IF NOT EXISTS cinenova_users_username_lower_uidx
     ON cinenova_users (lower(username));
 CREATE UNIQUE INDEX IF NOT EXISTS cinenova_users_email_lower_uidx
     ON cinenova_users (lower(email));
+CREATE UNIQUE INDEX IF NOT EXISTS cinenova_users_google_sub_uidx
+    ON cinenova_users (google_sub) WHERE google_sub IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS cinenova_sessions (
     session_hash char(64) PRIMARY KEY,

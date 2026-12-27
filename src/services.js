@@ -335,6 +335,9 @@ async function deleteWatchProgress(userId, mediaType, itemId, seasonNumber, epis
   );
   return result.rowCount > 0;
 }
+async function clearWatchProgress(userId) {
+  await pool.query('DELETE FROM cinenova_watch_progress WHERE user_id = $1', [userId]);
+}
 
 async function listComments(mediaType, itemId) {
   return (await pool.query(
@@ -428,6 +431,6 @@ const resolvePoster = (pasted, uploaded) => uploaded || (String(pasted || '').tr
 module.exports = {
   initialize, trackVisit, analyticsSummary, recentVisits, visits, subscribe, latestUpdates, addUpdate,
   listWatchlist, saveWatchlistItem, syncWatchlist, deleteWatchlistItem,
-  listWatchProgress, saveWatchProgress, syncWatchProgress, deleteWatchProgress, listComments, addComment,
+  listWatchProgress, saveWatchProgress, syncWatchProgress, deleteWatchProgress, clearWatchProgress, listComments, addComment,
   handleVideo, handlePoster, resolvePoster, fmtBytes,
 };

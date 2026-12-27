@@ -13,6 +13,8 @@
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
+    "cloudinary": "^2.12.1",
+    "google-auth-library": "^11.4.1",
     "pg": "^8.23.1"
   }
 }

@@ -124,6 +124,18 @@ async function getNowPlaying(page = 1, limit = 20) {
   if (d && d.results && d.results.length) return { results: d.results.slice(0, limit), total_pages: parseInt(d.total_pages || 1, 10) };
   return { results: placeholderTitles(limit, 'movie'), total_pages: 1 };
 }
+async function getUpcomingMovies(page = 1, limit = 20) {
+  const d = await fetchFromTMDB('/movie/upcoming', { language: 'en-US', page, region: 'US' });
+  if (!d || !Array.isArray(d.results)) return { results: [], total_pages: 0 };
+  const today = new Date().toISOString().slice(0, 10);
+  const upcoming = d.results
+    .filter((movie) => !movie.release_date || movie.release_date >= today)
+    .sort((a, b) => {
+      const dateOrder = String(a.release_date || '9999-12-31').localeCompare(String(b.release_date || '9999-12-31'));
+      return dateOrder || Number(b.popularity || 0) - Number(a.popularity || 0);
+    });
+  return { results: upcoming.slice(0, limit), total_pages: parseInt(d.total_pages || 1, 10) };
+}
 const FALLBACK_GENRES = {
   movie: [[12, 'Adventure'], [16, 'Animation'], [35, 'Comedy'], [80, 'Crime'], [99, 'Documentary'], [18, 'Drama'], [10751, 'Family'], [14, 'Fantasy'], [36, 'History'], [27, 'Horror'], [9648, 'Mystery'], [10749, 'Romance'], [878, 'Science Fiction'], [53, 'Thriller'], [10752, 'War'], [37, 'Western']],
   tv: [[10759, 'Action & Adventure'], [16, 'Animation'], [35, 'Comedy'], [80, 'Crime'], [99, 'Documentary'], [18, 'Drama'], [10751, 'Family'], [9648, 'Mystery'], [10765, 'Sci-Fi & Fantasy'], [10768, 'War & Politics'], [37, 'Western']],
@@ -242,7 +254,7 @@ async function getCollectionParts(cid) {
 }
 
 module.exports = {
-  cfg, fetchFromTMDB, getTrendingMovies, getTrendingTV, getDiscover, searchTitles, getNowPlaying, getGenres,
+  cfg, fetchFromTMDB, getTrendingMovies, getTrendingTV, getDiscover, searchTitles, getNowPlaying, getUpcomingMovies, getGenres,
   COUNTRIES, getPosterUrl, getBackdropUrl, getProfileUrl, getStillUrl, titleOf, yearOf, isModernCatalogTitle, watchUrl, formatRuntime,
   vidsrcEmbedUrls, getTitleDetails, getTrailerKey, getTitleTrailerKey, getCast, getSimilarTitles, getRecommendedTitles,
   getSeasonEpisodes, getCollectionParts, placeholderTitles, SITE_NAME,

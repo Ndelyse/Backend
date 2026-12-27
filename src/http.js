@@ -24,25 +24,44 @@ function readBody(req, limit = 2 * 1024 * 1024) {
 }
 
 // Streaming multipart/form-data parser: text fields in memory, files streamed to temp files.
-function parseMultipart(req, boundary) {
+function parseMultipart(req, boundary, maxFileSize = Infinity) {
   return new Promise((resolve, reject) => {
     const delim = Buffer.from('\r\n--' + boundary);
     let buf = Buffer.from('\r\n');
     let state = 'preamble';
-    const fields = {}, files = {};
+    const fields = {}, files = {}, pendingWrites = [];
     let cur = null, failed = false;
+    let fileTooLarge = false;
 
     const fail = (e) => { if (!failed) { failed = true; reject(e); } };
 
     function write(chunk) {
       if (!chunk.length || !cur) return;
+      if (cur.skip) return;
+      if (cur.stream && cur.size + chunk.length > maxFileSize) {
+        fileTooLarge = true;
+        const tmp = cur.tmp, stream = cur.stream;
+        stream.once('close', () => fs.unlink(tmp, (error) => {
+          if (error && error.code !== 'ENOENT') console.error('Could not remove oversized upload:', error.message);
+        }));
+        stream.destroy();
+        cur = { name: cur.name, skip: true };
+        return;
+      }
       if (cur.stream) { cur.size += chunk.length; cur.stream.write(chunk); }
       else { cur.len += chunk.length; if (cur.len > 1024 * 1024) return fail(new Error('Field too large')); cur.chunks.push(Buffer.from(chunk)); }
     }
     function finish() {
       if (!cur) return;
       if (cur.stream) {
-        cur.stream.end();
+        const stream = cur.stream;
+        const finished = new Promise((done, fail) => {
+          stream.once('finish', done);
+          stream.once('error', fail);
+        });
+        finished.catch(() => {});
+        pendingWrites.push(finished);
+        stream.end();
         files[cur.name] = { name: cur.filename, tmp_name: cur.tmp, size: cur.size, type: cur.type, error: 0 };
       } else fields[cur.name] = Buffer.concat(cur.chunks).toString('utf8');
       cur = null;
@@ -95,9 +114,15 @@ function parseMultipart(req, boundary) {
       step();
       if (cur && cur.stream && cur.stream.writableNeedDrain) { req.pause(); cur.stream.once('drain', () => req.resume()); }
     });
-    req.on('end', () => {
+    req.on('end', async () => {
       if (failed) return;
       if (cur && cur.stream) { cur.stream.end(); fs.unlink(cur.tmp, () => {}); }
+      try {
+        await Promise.all(pendingWrites);
+      } catch (error) {
+        return fail(error);
+      }
+      if (fileTooLarge) return fail(new ApiError('File size exceeds the 2MB limit.', 400, { message: 'File size exceeds the 2MB limit.' }));
       resolve({ fields, files });
     });
     req.on('error', fail);
@@ -111,7 +136,10 @@ async function parseRequest(req, url) {
     const ct = String(req.headers['content-type'] || '');
     if (ct.startsWith('multipart/form-data')) {
       const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(ct);
-      if (m) ({ fields: body, files } = await parseMultipart(req, m[1] || m[2]));
+      if (m) {
+        const maxFileSize = url.pathname === '/api/auth/profile' ? 2 * 1024 * 1024 : Infinity;
+        ({ fields: body, files } = await parseMultipart(req, m[1] || m[2], maxFileSize));
+      }
     } else if (ct.includes('application/json')) {
       try { body = JSON.parse((await readBody(req)).toString('utf8') || '{}'); } catch { body = {}; }
     } else {

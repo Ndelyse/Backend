@@ -16,10 +16,12 @@ async function findEmbedCatalogEntry(tmdbId, mediaType) {
 
 async function getAgasobanuyeData() {
   const grouped = new Map();
+  let catalogOrder = 0;
   for (const [slug, e] of await loadEmbedCatalog()) {
     const g = e.genre || 'Other';
     if (!grouped.has(g)) grouped.set(g, []);
-    grouped.get(g).push({ ...e, slug });
+    grouped.get(g).push({ ...e, slug, catalog_order: catalogOrder });
+    catalogOrder += 1;
   }
   return grouped;
 }
@@ -69,14 +71,23 @@ async function enrichCuratedMovie(movie) {
     backdrop_path: details.backdrop_path || null,
     vote_average: movie.rating ? Number(movie.rating) : Number(details.vote_average || 0),
     year, country: movie.country || '', trailer_key: trailerKey,
-    episodes: movie.episodes || {}, slug: movie.slug || null, is_tv: mediaType === 'tv',
+    episodes: movie.episodes || {}, agasobanuye_episodes: movie.agasobanuye_episodes || [],
+    interpreter: movie.interpreter || '', is_agasobanuye: movie.is_agasobanuye !== false,
+    uploaded_at: movie.uploaded_at || movie.created_at || null,
+    catalog_order: movie.catalog_order,
+    slug: movie.slug || null, is_tv: mediaType === 'tv',
   };
 }
 
 async function getAgasobanuyeMovies() {
   const out = [];
   for (const [genre, movies] of await getAgasobanuyeData()) {
-    out.push([genre, await Promise.all(movies.map(enrichCuratedMovie))]);
+    const dubbedMovies = movies.filter((movie) => {
+      if (movie.is_agasobanuye === false) return false;
+      if (Array.isArray(movie.agasobanuye_episodes) && movie.agasobanuye_episodes.some((episode) => episode.video_url)) return true;
+      return Object.values(movie.episodes || {}).some((url) => String(url || '').trim());
+    });
+    out.push([genre, await Promise.all(dubbedMovies.map(enrichCuratedMovie))]);
   }
   return out; // ordered [genre, items[]]
 }

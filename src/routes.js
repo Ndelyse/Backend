@@ -1,12 +1,19 @@
 'use strict';
 // API routes — one handler per PHP endpoint, same request/response contract.
 const os = require('os');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const store = require('./store');
 const auth = require('./auth');
 const t = require('./tmdb');
 const cat = require('./catalog');
 const svc = require('./services');
 const { ApiError } = require('./http');
+const { env } = require('./env');
+const { OAuth2Client } = require('google-auth-library');
+const cloudinary = require('cloudinary').v2;
+const googleOAuthClient = new OAuth2Client();
 
 const param = (ctx, k, d = '') => (ctx.body[k] !== undefined ? ctx.body[k] : ctx.query[k] !== undefined ? ctx.query[k] : d);
 const str = (v) => (v === undefined || v === null ? '' : String(v));
@@ -70,6 +77,200 @@ async function authRoute(ctx) {
     return ok({ user: auth.publicUser(updated) }, 'Your profile was updated.');
   }
   throw new ApiError('Unknown action.', 400);
+}
+
+async function googleAuthRoute(ctx) {
+  needPost(ctx);
+  auth.requireCsrf(ctx);
+
+  const clientId = str(env('GOOGLE_CLIENT_ID', '')).trim();
+  if (!/\.apps\.googleusercontent\.com$/i.test(clientId)) {
+    throw new ApiError('Google sign-in is not configured with a valid OAuth client ID.', 503);
+  }
+  const credential = str(ctx.body.credential).trim();
+  if (!credential || credential.length > 12000) throw new ApiError('A Google credential is required.', 422);
+
+  let payload;
+  try {
+    const ticket = await googleOAuthClient.verifyIdToken({ idToken: credential, audience: clientId });
+    payload = ticket.getPayload();
+  } catch (error) {
+    if (error.response?.status === 400 || error.response?.status === 401
+      || /invalid token|token expired|token used too early|wrong recipient|audience|signature|no pem found|wrong number of segments/i.test(String(error.message))) {
+      throw new ApiError('Google credential is invalid or expired. Please try again.', 401);
+    }
+    throw new ApiError('Google sign-in is temporarily unavailable. Please try again.', 503);
+  }
+  if (!payload?.sub || !payload.email || payload.email_verified !== true || !auth.validEmail(payload.email)) {
+    throw new ApiError('Google must provide a verified email address to sign in.', 401);
+  }
+
+  const user = await auth.getOrCreateGoogleUser({
+    google_sub: payload.sub,
+    email: payload.email,
+    name: payload.name,
+    avatar_url: payload.picture,
+    accept_terms: ctx.body.accept_terms === 'true',
+  });
+  auth.loginRecord(ctx, user);
+  return ok({
+    user: auth.publicUser(user),
+    return_url: auth.safeReturnUrl(ctx.body.return_url),
+  }, 'Signed in with Google.');
+}
+
+function validAvatarImage(file) {
+  if (!file || file.error || file.size < 1 || file.size > 2 * 1024 * 1024) return false;
+  const ext = path.extname(file.name).toLowerCase();
+  const types = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+  };
+  if (!types[ext] || types[ext] !== String(file.type || '').toLowerCase()) return false;
+
+  const header = Buffer.alloc(12);
+  let fd;
+  try {
+    fd = fs.openSync(file.tmp_name, 'r');
+    const bytesRead = fs.readSync(fd, header, 0, header.length, 0);
+    if (bytesRead < 12) return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  return (header[0] === 0xff && header[1] === 0xd8)
+    || header.subarray(1, 4).toString() === 'PNG'
+    || (header.subarray(0, 4).toString() === 'RIFF' && header.subarray(8, 12).toString() === 'WEBP');
+}
+
+async function uploadAvatar(file) {
+  const cloudName = str(env('CLOUDINARY_CLOUD_NAME', '')).trim();
+  const apiKey = str(env('CLOUDINARY_API_KEY', '')).trim();
+  const apiSecret = str(env('CLOUDINARY_API_SECRET', '')).trim();
+  if (cloudName && apiKey && apiSecret) {
+    cloudinary.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret, secure: true });
+    try {
+      const result = await cloudinary.uploader.upload(file.tmp_name, {
+        folder: 'cinenova/avatars',
+        resource_type: 'image',
+        allowed_formats: ['jpg', 'jpeg', 'png', 'webp'],
+      });
+      if (!result.secure_url || !result.secure_url.startsWith('https://res.cloudinary.com/')) {
+        throw new Error('Cloudinary did not return a secure avatar URL.');
+      }
+      return result.secure_url.replace(
+        '/image/upload/',
+        '/image/upload/q_auto,f_auto,w_256,h_256,c_fill,g_face/',
+      );
+    } catch (error) {
+      console.error('Cloudinary avatar upload failed:', error.message);
+      throw new ApiError('The profile photo could not be uploaded. Please try again.', 502);
+    }
+  }
+
+  const extension = path.extname(file.name).toLowerCase();
+  const filename = `${crypto.randomBytes(16).toString('hex')}${extension}`;
+  const avatarDirectory = path.join(store.UPLOAD_ROOT, 'avatars');
+  await fs.promises.mkdir(avatarDirectory, { recursive: true });
+  await fs.promises.copyFile(file.tmp_name, path.join(avatarDirectory, filename), fs.constants.COPYFILE_EXCL);
+  return `/uploads/avatars/${filename}`;
+}
+
+async function cleanupAvatar(avatarUrl) {
+  try {
+    const localAvatar = /^\/uploads\/avatars\/([a-f0-9]{32}\.(?:jpe?g|png|webp))$/i.exec(String(avatarUrl || ''));
+    if (localAvatar) {
+      await fs.promises.unlink(path.join(store.UPLOAD_ROOT, 'avatars', localAvatar[1]));
+      return;
+    }
+    if (!avatarUrl || !/^https:\/\/res\.cloudinary\.com\//i.test(avatarUrl)) return;
+    const cloudName = str(env('CLOUDINARY_CLOUD_NAME', '')).trim();
+    const apiKey = str(env('CLOUDINARY_API_KEY', '')).trim();
+    const apiSecret = str(env('CLOUDINARY_API_SECRET', '')).trim();
+    if (!cloudName || !apiKey || !apiSecret) throw new Error('Cloudinary credentials are not configured.');
+
+    const parsed = new URL(avatarUrl);
+    const prefix = `/${cloudName}/image/upload/`;
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com' || !parsed.pathname.startsWith(prefix)) return;
+
+    const segments = parsed.pathname.slice(prefix.length).split('/').filter(Boolean);
+    const versionIndex = segments.findIndex((segment) => /^v\d+$/.test(segment));
+    if (versionIndex >= 0) segments.splice(0, versionIndex + 1);
+    else {
+      while (segments.length && (segments[0].includes(',') || /^(?:q_|f_|w_|h_|c_|g_|e_|ar_|r_|dpr_|x_|y_|z_)/.test(segments[0]))) {
+        segments.shift();
+      }
+    }
+    if (!segments.length) return;
+    segments[segments.length - 1] = segments[segments.length - 1].replace(/\.[^.]+$/, '');
+    const publicId = segments.join('/');
+    if (!publicId) return;
+
+    cloudinary.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret, secure: true });
+    await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
+  } catch (error) {
+    console.error('Could not remove replaced avatar:', error.message);
+  }
+}
+
+async function authProfileRoute(ctx) {
+  const avatarFile = ctx.files.avatar;
+  try {
+    if (ctx.method !== 'PUT') throw new ApiError('Method not allowed.', 405);
+    auth.requireCsrf(ctx);
+    const me = await auth.requireLogin(ctx);
+    const name = ctx.body.name === undefined ? me.name : str(ctx.body.name).trim();
+    const currentPassword = str(ctx.body.currentPassword);
+    const newPassword = str(ctx.body.newPassword);
+    const confirmNewPassword = str(ctx.body.confirmNewPassword);
+    const errors = [];
+
+    if (!name) errors.push('Display name is required.');
+    if ([...name].length > 120) errors.push('Display name must be 120 characters or fewer.');
+
+    if (avatarFile && !validAvatarImage(avatarFile)) {
+      errors.push('Choose a valid JPG, PNG, or WebP image no larger than 2 MB.');
+    }
+
+    const suppliedAvatar = str(ctx.body.avatar).trim();
+    const allowedPreset = /^preset:(film-director|sci-fi-hero|action-star|popcorn-lover|retro-cinema|neon-cyberpunk|anime-cinephile|vip-critic)$/.test(suppliedAvatar);
+    const allowedLocalAvatar = /^\/uploads\/avatars\/[a-f0-9]{32}\.(?:jpe?g|png|webp)$/i.test(suppliedAvatar);
+    if (suppliedAvatar && !allowedPreset && !allowedLocalAvatar && !/^https:\/\/res\.cloudinary\.com\/[^/]+\/image\/upload\//i.test(suppliedAvatar)) {
+      errors.push('Choose a built-in avatar or a secure Cloudinary image URL.');
+    }
+    if (avatarFile && suppliedAvatar) errors.push('Upload a profile photo or provide its URL, not both.');
+
+    const changingPassword = Boolean(currentPassword || newPassword || confirmNewPassword);
+    if (changingPassword) {
+      if (!me.password_hash) errors.push('Google sign-in accounts cannot change their password here.');
+      else if (!currentPassword) errors.push('Enter your current password.');
+      else if (!auth.verifyPassword(currentPassword, me.password_hash)) errors.push('Your current password is incorrect.');
+      if (Buffer.byteLength(newPassword) < 8) errors.push('New password must be at least 8 characters.');
+      if (newPassword !== confirmNewPassword) errors.push('The new passwords do not match.');
+    }
+    if (errors.length) throw new ApiError(errors.join(' '), 422, { errors });
+
+    const hasAvatar = Object.prototype.hasOwnProperty.call(ctx.body, 'avatar');
+    const avatarUrl = avatarFile
+      ? await uploadAvatar(avatarFile)
+      : hasAvatar ? (suppliedAvatar || null) : me.avatar_url;
+    const updated = await auth.updateUser(me.id, {
+      name,
+      avatar_url: avatarUrl,
+      ...(changingPassword ? { password_hash: auth.hashPassword(newPassword) } : {}),
+    });
+    if (me.avatar_url !== avatarUrl) void cleanupAvatar(me.avatar_url);
+    return ok({ user: auth.publicUser(updated) }, 'Your account settings were saved.');
+  } finally {
+    if (avatarFile?.tmp_name) {
+      try {
+        await fs.promises.unlink(avatarFile.tmp_name);
+      } catch (error) {
+        if (error.code !== 'ENOENT') console.error('Could not remove temporary avatar upload:', error.message);
+      }
+    }
+  }
 }
 
 // ============ catalog ============
@@ -174,9 +375,18 @@ async function catalogRoute(ctx) {
     case 'agasobanuye': {
       const rows = (await cat.getAgasobanuyeMovies()).map(([genre, movies]) => ({
         genre,
-        items: movies.filter(t.isModernCatalogTitle).map((m) => ({ ...m, watch_url: t.watchUrl({ id: m.tmdb_id }, m.media_type), poster_url: t.getPosterUrl(m.poster_path || null) })),
+        items: movies.filter(t.isModernCatalogTitle).map((m) => ({
+          ...m,
+          watch_url: t.watchUrl({ id: m.tmdb_id }, m.media_type),
+          poster_url: t.getPosterUrl(m.poster_path || null),
+          episode_count: m.agasobanuye_episodes?.length || Object.keys(m.episodes || {}).length,
+        })),
       })).filter((row) => row.items.length);
       return ok({ rows });
+    }
+    case 'upcoming': {
+      const result = await t.getUpcomingMovies(page, limit);
+      return ok(await catalogResponse(result.results, 'movie', result.total_pages, page));
     }
     case 'hero': return ok({ slides: decorate((await t.getTrendingMovies('week', 12)).results, 'movie') });
     default: throw new ApiError('Unknown catalog type.', 400);
@@ -190,6 +400,10 @@ async function watchRoute(ctx, req) {
   const mediaType = ctx.query.type === 'tv' ? 'tv' : 'movie';
   const entry = await cat.findEmbedCatalogEntry(id, mediaType);
   const isLocal = !!entry && (entry.source || 'tmdb') === 'local';
+  const curatedEpisodeSources = Object.values((entry && entry.episodes) || {}).some((url) => str(url).trim());
+  const dubbedEpisodeSources = Array.isArray(entry && entry.agasobanuye_episodes) ? entry.agasobanuye_episodes : [];
+  const hasDubbedSources = curatedEpisodeSources || dubbedEpisodeSources.some((episode) => str(episode.video_url).trim());
+  const isAgasobanuye = !!entry && entry.is_agasobanuye !== false && hasDubbedSources;
 
   let details = await t.getTitleDetails(id, mediaType);
   if (isLocal) {
@@ -200,7 +414,8 @@ async function watchRoute(ctx, req) {
   await svc.trackVisit(req, `watch:${mediaType}:${id}:${title}`);
 
   const season = ctx.query.season !== undefined ? Math.max(1, num(ctx.query.season)) : 1;
-  const episodeNum = ctx.query.episode !== undefined ? Math.max(1, num(ctx.query.episode)) : 1;
+  const episodeParam = ctx.query.ep !== undefined ? ctx.query.ep : ctx.query.episode;
+  const episodeNum = episodeParam !== undefined ? Math.max(1, num(episodeParam)) : 1;
 
   const curatedItems = [];
   const curated = (entry && entry.episodes) || {};
@@ -232,7 +447,7 @@ async function watchRoute(ctx, req) {
         source_type: curatedItems[0].source_type,
         download_url: ['upload', 'direct'].includes(curatedItems[0].source_type) ? curatedItems[0].url : null,
       }];
-  } else if (mediaType === 'movie' && id > 0) {
+  } else if (mediaType === 'movie' && id > 0 && !isAgasobanuye) {
     const urls = t.vidsrcEmbedUrls(id, 'movie');
     if (urls.length) {
       episodeList = [{
@@ -240,7 +455,29 @@ async function watchRoute(ctx, req) {
         source_type: 'vidsrc', download_url: null,
       }];
     }
-  } else if (mediaType === 'tv') {
+  } else if (mediaType === 'tv' && isAgasobanuye) {
+    const sourceEpisodes = dubbedEpisodeSources.length
+      ? dubbedEpisodeSources
+      : Object.entries(curated).map(([name, video_url], index) => {
+        const match = /\b(?:episode|ep|e)\s*(\d+)\b/i.exec(name);
+        return { episode_number: match ? Number(match[1]) : index + 1, title: name, video_url };
+      });
+    switcherHeading = 'Episodes';
+    episodeList = sourceEpisodes
+      .filter((ep) => str(ep.video_url).trim())
+      .map((ep, index) => {
+        const number = Math.max(1, num(ep.episode_number) || index + 1);
+        const url = str(ep.video_url).trim();
+        const direct = /\/uploads\/videos\//i.test(url) || /\.(mp4|webm|m4v|mov|m3u8)(?:[?#].*)?$/i.test(url);
+        return {
+          kind: 'episode', episode_number: number,
+          name: str(ep.title || ep.name).trim() || `Episode ${number}`,
+          overview: '', still_url: null, watch_url: url, fallback_watch_url: null,
+          source_type: direct ? 'direct' : 'embed',
+        };
+      })
+      .sort((a, b) => a.episode_number - b.episode_number);
+  } else if (mediaType === 'tv' && !isAgasobanuye) {
     const seasonNumber = season;
     const raw = await t.getSeasonEpisodes(id, seasonNumber);
     switcherHeading = 'Episodes — Season ' + seasonNumber;
@@ -264,7 +501,10 @@ async function watchRoute(ctx, req) {
   if (mediaType === 'movie') {
     const b = num(details.budget), r = num(details.revenue);
     facts.push(['Budget', b > 0 ? usd(b) : 'Not disclosed'], ['Revenue', r > 0 ? usd(r) : 'Not disclosed']);
-  } else facts.push(['Seasons', str(details.number_of_seasons ?? '')], ['Episodes', str(details.number_of_episodes ?? '')]);
+  } else facts.push(
+    ['Seasons', str(isAgasobanuye ? 1 : details.number_of_seasons ?? '')],
+    ['Episodes', str(isAgasobanuye ? episodeList.length : details.number_of_episodes ?? '')],
+  );
   facts = facts.filter((f) => str(f[1]) !== '');
 
   const cast = (isLocal ? [] : t.getCast(details, 30)).map((m) => ({ name: m.name || '', character: m.character || '', profile_url: t.getProfileUrl(m.profile_path || null) }));
@@ -291,7 +531,7 @@ async function watchRoute(ctx, req) {
     trailer_key: isLocal ? null : t.getTrailerKey(details), cast, facts, similar,
     vidsrc_base_url: t.cfg().vidsrc.replace(/\/+$/, ''), vidsrc_urls: vids, vidsrc_url: vids[0] || null,
     switcher_heading: switcherHeading, episode_items: episodeList, season, episode: episodeNum,
-    number_of_seasons: mediaType === 'tv' ? num(details.number_of_seasons) : 0,
+    number_of_seasons: mediaType === 'tv' ? (isAgasobanuye ? 1 : num(details.number_of_seasons)) : 0,
     seasons: mediaType === 'tv'
       ? (details.seasons || []).filter((item) => Number(item.season_number) > 0).map((item) => ({
         season_number: Number(item.season_number), name: str(item.name || ''),
@@ -300,6 +540,7 @@ async function watchRoute(ctx, req) {
     watch_full_label: mediaType === 'movie' ? 'Watch Full Movie' : 'Watch Full Episode',
     browse_href: mediaType === 'tv' ? 'series.html' : 'movies.html', browse_label: mediaType === 'tv' ? 'Series' : 'Movies',
     comments_key: `cinenova_comments_${mediaType}_${id}`, is_curated: entry !== null,
+    is_agasobanuye: isAgasobanuye, interpreter: isAgasobanuye ? str(entry.interpreter) : '',
   });
 }
 
@@ -406,6 +647,10 @@ async function watchProgressRoute(ctx) {
     const episode_number = Math.max(0, num(ctx.body.episode_number));
     if (!item_id || item_id.length > 100) throw new ApiError('A valid title id is required.', 422);
     await svc.deleteWatchProgress(user.id, media_type, item_id, season_number, episode_number);
+    return { success: true };
+  }
+  if (action === 'clear') {
+    await svc.clearWatchProgress(user.id);
     return { success: true };
   }
   throw new ApiError('Unknown action.', 400);
@@ -560,7 +805,7 @@ async function adminSettings(ctx) {
 async function adminUsers(ctx) {
   const me = await auth.requireAdmin(ctx);
   const action = str(param(ctx, 'action'));
-  if (ctx.method === 'GET') return ok({ users: (await auth.readUsers()).map(({ password_hash, ...u }) => u) });
+  if (ctx.method === 'GET') return ok({ users: (await auth.readUsers()).map(({ password_hash, google_sub, ...u }) => u) });
   needPost(ctx); auth.requireCsrf(ctx);
   const id = num(ctx.body.id);
   if (action === 'update') {
@@ -572,6 +817,14 @@ async function adminUsers(ctx) {
     const updated = await auth.updateUser(id, changes);
     if (!updated) throw new ApiError('User not found.', 404);
     return { success: true, message: 'User updated.' };
+  }
+  if (action === 'reset-avatar') {
+    const target = await auth.findById(id);
+    if (!target) throw new ApiError('User not found.', 404);
+    const updated = await auth.updateUser(id, { avatar_url: null });
+    if (!updated) throw new ApiError('User not found.', 404);
+    if (target.avatar_url) void cleanupAvatar(target.avatar_url);
+    return { success: true, message: 'User avatar reset.' };
   }
   if (action === 'delete') {
     if (id === Number(me.id)) throw new ApiError('You cannot delete your own account.', 422);
@@ -592,6 +845,9 @@ async function adminUpload(ctx) {
 }
 
 async function adminMovies(ctx) {
+  const createdUploads = [];
+  let catalogWriteCompleted = false;
+  try {
   await auth.requireAdmin(ctx);
   const action = str(param(ctx, 'action'));
   const catalog = await store.readCatalog();
@@ -599,68 +855,157 @@ async function adminMovies(ctx) {
     const slug = str(ctx.query.slug);
     if (slug) {
       if (!catalog.has(slug)) throw new ApiError('Title not found.', 404);
-      const e = { ...catalog.get(slug), slug }; e.episodes_text = store.episodesToLines(e.episodes || {});
+      const e = { ...catalog.get(slug), slug };
+      e.is_agasobanuye = e.is_agasobanuye !== false
+        && (!!e.agasobanuye_episodes?.length || Object.keys(e.episodes || {}).length > 0);
+      e.agasobanuye_video_url = e.agasobanuye_video_url || Object.values(e.episodes || {})[0] || '';
+      e.agasobanuye_episodes = Array.isArray(e.agasobanuye_episodes) ? e.agasobanuye_episodes : [];
+      e.episodes_text = store.episodesToLines(e.episodes || {});
       return ok({ movie: e });
     }
     return ok({ movies: [...catalog].map(([slug, e]) => ({
       slug, title: e.title || 'Untitled', tmdb_id: e.tmdb_id ?? null, media_type: e.media_type || 'movie', genre: e.genre || '',
       country: e.country || '', year: e.year || '', source: e.source || 'tmdb', poster_url: e.poster_url || null,
-      episode_count: Object.keys(e.episodes || {}).length, use_vidsrc: !!e.use_vidsrc })) });
+      episode_count: e.agasobanuye_episodes?.length || Object.keys(e.episodes || {}).length,
+      is_agasobanuye: e.is_agasobanuye !== false && (!!e.agasobanuye_episodes?.length || Object.keys(e.episodes || {}).length > 0),
+      interpreter: e.interpreter || '', use_vidsrc: !!e.use_vidsrc })) });
   }
   needPost(ctx); auth.requireCsrf(ctx);
 
-  async function readForm() {
+    async function readForm() {
     const errors = [], b = ctx.body;
     const title = str(b.title).trim(); if (!title) errors.push('Title is required.');
     const mediaType = b.media_type === 'tv' ? 'tv' : 'movie';
-    const source = b.source === 'local' ? 'local' : 'tmdb';
+    const isAgasobanuye = !phpEmpty(b.is_agasobanuye);
+    const source = b.source === 'local' || (isAgasobanuye && num(b.tmdb_id) <= 0) ? 'local' : 'tmdb';
     const tmdbId = num(b.tmdb_id);
     const useVidsrc = !phpEmpty(b.use_vidsrc);
     const episodes = store.parseEpisodeLines(str(b.episodes_text));
+    let agasobanuyeVideoUrl = str(b.agasobanuye_video_url).trim();
+    let agasobanuyeEpisodes = [];
+    if (isAgasobanuye && mediaType === 'tv') {
+      let submittedEpisodes = b.agasobanuye_episodes;
+      if (typeof submittedEpisodes === 'string') {
+        try { submittedEpisodes = JSON.parse(submittedEpisodes); }
+        catch { errors.push('Series episodes must be valid JSON.'); submittedEpisodes = []; }
+      }
+      if (!Array.isArray(submittedEpisodes) || submittedEpisodes.length > 100) {
+        errors.push('Series episodes must be a list of up to 100 items.');
+        submittedEpisodes = [];
+      }
+      const episodeNumbers = new Set();
+      for (let index = 0; index < submittedEpisodes.length; index += 1) {
+        const rawEpisode = submittedEpisodes[index] || {};
+        const episodeNumber = Number(rawEpisode.episode_number);
+        const episodeTitle = str(rawEpisode.title).trim();
+        let videoUrl = str(rawEpisode.video_url).trim();
+        const episodeFile = ctx.files[`episode_file_${index}`];
+        if (episodeFile) {
+          const uploaded = await svc.handleVideo(episodeFile);
+          if (!uploaded.ok) errors.push(`Episode ${index + 1}: ${uploaded.error}`);
+          else {
+            videoUrl = uploaded.url;
+            createdUploads.push(path.join(store.UPLOAD_ROOT, 'videos', uploaded.filename));
+          }
+        }
+        if (!Number.isSafeInteger(episodeNumber) || episodeNumber < 1 || episodeNumbers.has(episodeNumber)) {
+          errors.push('Episode numbers must be unique positive integers.');
+        } else episodeNumbers.add(episodeNumber);
+        if (!episodeTitle || episodeTitle.length > 120) errors.push(`Episode ${index + 1} needs a title of 120 characters or fewer.`);
+        if (!videoUrl) errors.push(`Episode ${index + 1} needs a video URL or uploaded file.`);
+        else if (!/^\/uploads\/videos\/[a-z0-9._-]+$/i.test(videoUrl)) {
+          try {
+            if (!['http:', 'https:'].includes(new URL(videoUrl).protocol)) throw new Error();
+          } catch { errors.push(`Episode ${index + 1} needs a valid HTTP(S) URL or uploaded video.`); }
+        }
+        if (videoUrl) {
+          agasobanuyeEpisodes.push({ episode_number: episodeNumber, title: episodeTitle, video_url: videoUrl });
+          episodes[episodeTitle || `Episode ${index + 1}`] = videoUrl;
+        }
+      }
+      if (!agasobanuyeEpisodes.length) errors.push('Add at least one playable episode for an Agasobanuye series.');
+    }
     let posterUrl = null;
-    if (ctx.files.poster_file) { const r = svc.handlePoster(ctx.files.poster_file); if (!r.ok) errors.push(r.error); else posterUrl = r.url; }
+    if (ctx.files.poster_file) {
+      const r = svc.handlePoster(ctx.files.poster_file);
+      if (!r.ok) errors.push(r.error);
+      else {
+        posterUrl = r.url;
+        createdUploads.push(path.join(store.UPLOAD_ROOT, 'posters', r.filename));
+      }
+    }
     if (ctx.files.video_file) {
       const r = await svc.handleVideo(ctx.files.video_file);
-      if (!r.ok) errors.push(r.error); else episodes[str(b.video_label ?? 'Full Movie').trim()] = r.url;
+      if (!r.ok) errors.push(r.error);
+      else {
+        createdUploads.push(path.join(store.UPLOAD_ROOT, 'videos', r.filename));
+        episodes[str(b.video_label ?? 'Full Movie').trim()] = r.url;
+        if (isAgasobanuye && mediaType === 'movie') agasobanuyeVideoUrl = r.url;
+      }
+    }
+    if (isAgasobanuye && mediaType === 'movie' && agasobanuyeVideoUrl) {
+      if (!/^\/uploads\/videos\/[a-z0-9._-]+$/i.test(agasobanuyeVideoUrl)) {
+        try {
+          if (!['http:', 'https:'].includes(new URL(agasobanuyeVideoUrl).protocol)) throw new Error();
+        } catch { errors.push('Use a valid HTTP(S) video URL or upload a video file.'); }
+      }
+      episodes['Full Movie'] = agasobanuyeVideoUrl;
     }
     // Validate AFTER uploads so a freshly uploaded video counts as a playable source.
-    if (!useVidsrc && !Object.keys(episodes).length) errors.push('At least one playable source is required (an embed/upload line, or enable VidSrc).');
+    if (isAgasobanuye && mediaType === 'movie' && !agasobanuyeVideoUrl) errors.push('Provide a dubbed video URL or upload a video file.');
+    if (!isAgasobanuye && !useVidsrc && !Object.keys(episodes).length) errors.push('At least one playable source is required (an embed/upload line, or enable VidSrc).');
     if (source === 'tmdb' && tmdbId <= 0 && !useVidsrc) errors.push('A TMDB id is required to use VidSrc for a non-local title.');
     return { errors, entry: {
       title, tmdb_id: source === 'local' && tmdbId <= 0 ? null : tmdbId, source, media_type: mediaType,
       genre: str(b.genre).trim(), country: str(b.country).trim(), year: str(b.year).trim(),
       rating: parseFloat(b.rating) || 0, description: str(b.description).trim(),
-      poster_url: svc.resolvePoster(b.poster_url, posterUrl), use_vidsrc: useVidsrc, episodes } };
-  }
+      poster_url: svc.resolvePoster(b.poster_url, posterUrl), use_vidsrc: useVidsrc, episodes,
+      is_agasobanuye: isAgasobanuye, interpreter: isAgasobanuye ? str(b.interpreter).trim() : '',
+      agasobanuye_video_url: isAgasobanuye && mediaType === 'movie' ? agasobanuyeVideoUrl : '',
+      agasobanuye_episodes: isAgasobanuye && mediaType === 'tv' ? agasobanuyeEpisodes : [],
+    } };
+    }
 
-  if (action === 'create') {
+    if (action === 'create') {
     const form = await readForm();
     if (form.errors.length) throw new ApiError(form.errors.join(' '), 422, { errors: form.errors });
     const entry = form.entry;
+    entry.uploaded_at = new Date().toISOString();
     if (!entry.tmdb_id && entry.source === 'local') entry.tmdb_id = store.syntheticId(store.slugify(entry.title));
     let slug = store.slugify(entry.title);
     if (catalog.has(slug)) slug += '-' + require('crypto').randomBytes(2).toString('hex');
-    catalog.set(slug, entry); await store.writeCatalog(catalog);
+    catalog.set(slug, entry); await store.writeCatalog(catalog); catalogWriteCompleted = true;
     try { await svc.addUpdate(`New ${entry.media_type === 'tv' ? 'series' : 'movie'} added: ${entry.title}`, slug, entry.title); } catch { /* never block publishing */ }
     return ok({ slug }, 'Title added to the catalog.');
-  }
-  if (action === 'update') {
+    }
+    if (action === 'update') {
     const slug = str(ctx.body.slug);
     if (!catalog.has(slug)) throw new ApiError('Title not found.', 404);
     const form = await readForm();
     if (form.errors.length) throw new ApiError(form.errors.join(' '), 422, { errors: form.errors });
     const entry = form.entry, old = catalog.get(slug);
+    const uploadSignature = (item) => JSON.stringify({
+      is_agasobanuye: item.is_agasobanuye !== false,
+      media_type: item.media_type,
+      movie: item.media_type === 'movie' ? (item.agasobanuye_video_url || item.episodes?.['Full Movie'] || '') : '',
+      episodes: item.media_type === 'tv' ? (item.agasobanuye_episodes || item.episodes || {}) : null,
+    });
+    entry.uploaded_at = old.uploaded_at || old.created_at || null;
+    if (entry.is_agasobanuye && uploadSignature(entry) !== uploadSignature(old)) {
+      entry.uploaded_at = new Date().toISOString();
+    }
     if (!entry.tmdb_id) entry.tmdb_id = old.tmdb_id || store.syntheticId(slug);
     if (!entry.poster_url) entry.poster_url = old.poster_url || null;
-    catalog.set(slug, entry); await store.writeCatalog(catalog);
+    catalog.set(slug, entry); await store.writeCatalog(catalog); catalogWriteCompleted = true;
     return { success: true, message: 'Title updated.' };
-  }
-  if (action === 'duplicate') {
+    }
+    if (action === 'duplicate') {
     const slug = str(ctx.body.slug);
     if (!catalog.has(slug)) throw new ApiError('Title not found.', 404);
     const copy = JSON.parse(JSON.stringify(catalog.get(slug)));
     const base = str(copy.title || 'Untitled');
     copy.title = base + ' (Copy)';
+    copy.uploaded_at = new Date().toISOString();
     let newSlug = store.slugify(base) + '-copy', n = 2;
     while (catalog.has(newSlug)) newSlug = store.slugify(base) + '-copy-' + n++;
     if ((copy.source || 'tmdb') === 'local') copy.tmdb_id = store.syntheticId(newSlug);
@@ -668,19 +1013,34 @@ async function adminMovies(ctx) {
     for (const [k, v] of catalog) { rebuilt.set(k, v); if (k === slug) rebuilt.set(newSlug, copy); }
     await store.writeCatalog(rebuilt);
     return ok({ slug: newSlug, title: copy.title }, 'Title duplicated.');
-  }
-  if (action === 'delete') { catalog.delete(str(ctx.body.slug)); await store.writeCatalog(catalog); return { success: true, message: 'Title removed from the catalog.' }; }
-  if (action === 'toggle_vidsrc') {
+    }
+    if (action === 'delete') { catalog.delete(str(ctx.body.slug)); await store.writeCatalog(catalog); return { success: true, message: 'Title removed from the catalog.' }; }
+    if (action === 'toggle_vidsrc') {
     const slug = str(ctx.body.slug);
     if (!catalog.has(slug)) throw new ApiError('Title not found.', 404);
     const e = catalog.get(slug); e.use_vidsrc = !e.use_vidsrc; await store.writeCatalog(catalog);
     return ok({ use_vidsrc: e.use_vidsrc }, 'Updated.');
+    }
+    throw new ApiError('Unknown action.', 400);
+  } finally {
+    const cleanup = Object.values(ctx.files || {}).map(async (file) => {
+      if (!file?.tmp_name) return;
+      try { await fs.promises.unlink(file.tmp_name); }
+      catch (error) { if (error.code !== 'ENOENT') console.error('Could not remove temporary admin upload:', error.message); }
+    });
+    if (!catalogWriteCompleted) {
+      cleanup.push(...createdUploads.map(async (file) => {
+        try { await fs.promises.unlink(file); }
+        catch (error) { if (error.code !== 'ENOENT') console.error('Could not remove uncommitted admin upload:', error.message); }
+      }));
+    }
+    await Promise.all(cleanup);
   }
-  throw new ApiError('Unknown action.', 400);
 }
 
 module.exports = {
-  'auth': authRoute, 'catalog': catalogRoute, 'watch': watchRoute, 'updates': updatesRoute,
+  'auth': authRoute, 'auth/google': googleAuthRoute, 'auth/profile': authProfileRoute,
+  'catalog': catalogRoute, 'watch': watchRoute, 'updates': updatesRoute,
   'newsletter': newsletterRoute, 'track': trackRoute, 'watchlist': watchlistRoute,
   'watch-progress': watchProgressRoute, 'comments': commentsRoute,
   'admin/dashboard': adminDashboard, 'admin/categories': adminCategories, 'admin/countries': adminCountries,

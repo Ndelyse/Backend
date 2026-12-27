@@ -3,6 +3,7 @@ client/dist/
 server/.env
 server/uploads/videos/*
 server/uploads/posters/*
+uploads/avatars/*
 !server/uploads/**/.gitkeep
 server/storage/cache/*.json
 .env 

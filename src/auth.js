@@ -37,7 +37,8 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const validEmail = (e) => EMAIL_RE.test(String(e)) && String(e).length <= 254;
 const dbUser = (row) => row ? ({
   id: Number(row.id), username: row.username, name: row.name, email: row.email,
-  password_hash: row.password_hash, role: row.role, plan: row.plan, status: row.status,
+  password_hash: row.password_hash, google_sub: row.google_sub, avatar_url: row.avatar_url,
+  role: row.role, plan: row.plan, status: row.status,
   joined: row.joined instanceof Date ? row.joined.toISOString().slice(0, 10) : row.joined || null,
 }) : null;
 
@@ -103,15 +104,21 @@ const findByUsername = async (username) => dbUser((await pool.query(
 const findByEmail = async (email) => dbUser((await pool.query(
   'SELECT * FROM cinenova_users WHERE lower(email) = lower($1) LIMIT 1', [String(email)],
 )).rows[0]);
+const findByGoogleSub = async (googleSub) => dbUser((await pool.query(
+  'SELECT * FROM cinenova_users WHERE google_sub = $1 LIMIT 1', [String(googleSub)],
+)).rows[0]);
 const findById = async (id) => dbUser((await pool.query(
   'SELECT * FROM cinenova_users WHERE id = $1', [Number(id)],
 )).rows[0]);
 
-async function insertUser({ username, name, email, password_hash, role = 'user', plan = 'Free', status = 'active', joined = null }) {
+async function insertUser({
+  username, name, email, password_hash, google_sub = null, avatar_url = null,
+  role = 'user', plan = 'Free', status = 'active', joined = null,
+}) {
   const result = await pool.query(
-    `INSERT INTO cinenova_users (username, name, email, password_hash, role, plan, status, joined)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-    [username, name || username, email, password_hash, role, plan, status, joined],
+    `INSERT INTO cinenova_users (username, name, email, password_hash, google_sub, avatar_url, role, plan, status, joined)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+    [username, name || username, email, password_hash, google_sub, avatar_url, role, plan, status, joined],
   );
   return dbUser(result.rows[0]);
 }
@@ -156,7 +163,10 @@ async function seedAdmin() {
 }
 
 async function updateUser(id, changes) {
-  const columns = { username: 'username', name: 'name', email: 'email', password_hash: 'password_hash', role: 'role', plan: 'plan', status: 'status' };
+  const columns = {
+    username: 'username', name: 'name', email: 'email', password_hash: 'password_hash',
+    google_sub: 'google_sub', avatar_url: 'avatar_url', role: 'role', plan: 'plan', status: 'status',
+  };
   const fields = Object.keys(columns).filter((key) => Object.prototype.hasOwnProperty.call(changes, key));
   if (!fields.length) return findById(id);
   const values = fields.map((key) => changes[key]);
@@ -198,9 +208,74 @@ async function register(username, email, password) {
   }
 }
 
+function googleUsername(email) {
+  const localPart = String(email).split('@')[0]
+    .replace(/[^a-zA-Z0-9_]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const base = localPart.length >= 3 ? localPart.slice(0, 14) : 'googleuser';
+  return `${base}_${crypto.randomBytes(2).toString('hex')}`;
+}
+
+async function getOrCreateGoogleUser({ google_sub, email, name, avatar_url, accept_terms = false }) {
+  google_sub = String(google_sub || '').trim();
+  email = String(email || '').trim().toLowerCase();
+  name = String(name || '').trim().slice(0, 120);
+  avatar_url = String(avatar_url || '').trim() || null;
+  if (!google_sub || !validEmail(email)) throw new ApiError('Google did not return a valid account.', 401);
+
+  const ensureActive = (user) => {
+    if ((user.status || 'active') !== 'active') throw new ApiError('This account is suspended.', 403);
+    return user;
+  };
+  const linkGoogleAccount = async (user) => {
+    if (user.google_sub && user.google_sub !== google_sub) {
+      throw new ApiError('This email is already linked to another Google account.', 409);
+    }
+    try {
+      return ensureActive(await updateUser(user.id, { google_sub, avatar_url }));
+    } catch (error) {
+      if (error.code !== '23505') throw error;
+      const linked = await findByGoogleSub(google_sub);
+      if (linked && Number(linked.id) === Number(user.id)) return ensureActive(linked);
+      throw new ApiError('This Google account is already linked to another user.', 409);
+    }
+  };
+
+  let user = await findByGoogleSub(google_sub);
+  if (user) return ensureActive(await updateUser(user.id, { avatar_url }));
+  user = await findByEmail(email);
+  if (user) return linkGoogleAccount(user);
+  if (!accept_terms) throw new ApiError('Please agree to the Terms of Service and Privacy Policy.', 422);
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      return await insertUser({
+        username: googleUsername(email),
+        name: (name || email.split('@')[0]).slice(0, 120),
+        email,
+        password_hash: null,
+        google_sub,
+        avatar_url,
+        role: 'user',
+        plan: 'Free',
+        status: 'active',
+        joined: new Date().toISOString().slice(0, 10),
+      });
+    } catch (error) {
+      if (error.code !== '23505') throw error;
+      user = await findByGoogleSub(google_sub) || await findByEmail(email);
+      if (user) return linkGoogleAccount(user);
+    }
+  }
+  throw new Error('Could not create a unique username for the Google account.');
+}
+
 const publicUser = (u) => ({
   id: Number(u.id), username: u.username || '', name: u.name || u.username || '',
-  email: u.email || '', role: u.role || 'user', plan: u.plan || 'Free', joined: u.joined || null,
+  email: u.email || '', avatar_url: u.avatar_url || null,
+  role: u.role || 'user', plan: u.plan || 'Free', status: u.status || 'active',
+  has_password: Boolean(u.password_hash), joined: u.joined || null,
 });
 
 function secureCookie(ctx, maxAge = null) {
@@ -327,8 +402,8 @@ function requireCsrf(ctx) {
 }
 
 module.exports = {
-  initialize, hashPassword, verifyPassword, readUsers, findByUsername, findByEmail, findById,
-  insertUser, createUser, seedAdmin, updateUser, deleteUser, validEmail, register, publicUser,
+  initialize, hashPassword, verifyPassword, readUsers, findByUsername, findByEmail, findByGoogleSub, findById,
+  insertUser, createUser, seedAdmin, updateUser, deleteUser, validEmail, register, getOrCreateGoogleUser, publicUser,
   loadSession, saveSession, startSession, currentUser, loginRecord, destroySession, lockoutRemaining,
   attemptLogin, csrfToken, csrfValid, safeReturnUrl, requireLogin, requireAdmin, requireCsrf, COOKIE,
 };
