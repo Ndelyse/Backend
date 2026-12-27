@@ -233,7 +233,10 @@ async function getOrCreateGoogleUser({ google_sub, email, name, avatar_url, acce
       throw new ApiError('This email is already linked to another Google account.', 409);
     }
     try {
-      return ensureActive(await updateUser(user.id, { google_sub, avatar_url }));
+      return ensureActive(await updateUser(user.id, {
+        google_sub,
+        ...(!user.avatar_url && avatar_url ? { avatar_url } : {}),
+      }));
     } catch (error) {
       if (error.code !== '23505') throw error;
       const linked = await findByGoogleSub(google_sub);
@@ -243,7 +246,11 @@ async function getOrCreateGoogleUser({ google_sub, email, name, avatar_url, acce
   };
 
   let user = await findByGoogleSub(google_sub);
-  if (user) return ensureActive(await updateUser(user.id, { avatar_url }));
+  if (user) {
+    return ensureActive(user.avatar_url || !avatar_url
+      ? user
+      : await updateUser(user.id, { avatar_url }));
+  }
   user = await findByEmail(email);
   if (user) return linkGoogleAccount(user);
   if (!accept_terms) throw new ApiError('Please agree to the Terms of Service and Privacy Policy.', 422);
@@ -372,7 +379,11 @@ function loginRecord(ctx, user) {
 }
 function lockoutRemaining(ctx) { const s = startSession(ctx); return s.lockout_until > now() ? s.lockout_until - now() : 0; }
 async function attemptLogin(ctx, username, password) {
-  const user = await findByUsername(String(username).trim());
+  const login = String(username).trim();
+  const user = await findByUsername(login) || (validEmail(login) ? await findByEmail(login) : null);
+  if (user && (user.status || 'active') === 'active' && !user.password_hash) {
+    throw new ApiError("This account uses Google Sign-In. Please click 'Continue with Google' below to log in.", 400);
+  }
   if (user && (user.status || 'active') === 'active' && verifyPassword(password, user.password_hash)) {
     loginRecord(ctx, user);
     delete ctx.session.failed_attempts; delete ctx.session.lockout_until;

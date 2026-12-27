@@ -79,6 +79,60 @@ async function authRoute(ctx) {
   throw new ApiError('Unknown action.', 400);
 }
 
+function isInvalidGoogleTokenError(error) {
+  return [400, 401, 403].includes(error.response?.status)
+    || /invalid token|token expired|token used too early|wrong recipient|audience|signature|no pem found|wrong number of segments/i.test(String(error.message));
+}
+
+function googleTokenError(error) {
+  if (isInvalidGoogleTokenError(error)) {
+    throw new ApiError('Google access token is invalid or expired. Please try again.', 401);
+  }
+  throw new ApiError('Google sign-in is temporarily unavailable. Please try again.', 503);
+}
+
+async function googleUserInfoFromAccessToken(accessToken, clientId) {
+  let tokenInfo;
+  try {
+    tokenInfo = await googleOAuthClient.getTokenInfo(accessToken);
+  } catch (error) {
+    googleTokenError(error);
+  }
+
+  const subject = String(tokenInfo.sub || tokenInfo.user_id || '');
+  if (tokenInfo.aud !== clientId || !subject) {
+    throw new ApiError('Google access token is invalid or expired. Please try again.', 401);
+  }
+
+  let response;
+  try {
+    response = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    throw new ApiError('Google sign-in is temporarily unavailable. Please try again.', 503);
+  }
+
+  if (!response.ok) {
+    if ([400, 401, 403].includes(response.status)) {
+      throw new ApiError('Google access token is invalid or expired. Please try again.', 401);
+    }
+    throw new ApiError('Google sign-in is temporarily unavailable. Please try again.', 503);
+  }
+
+  let profile;
+  try {
+    profile = await response.json();
+  } catch {
+    throw new ApiError('Google sign-in is temporarily unavailable. Please try again.', 503);
+  }
+  if (String(profile?.sub || '') !== subject) {
+    throw new ApiError('Google access token is invalid or expired. Please try again.', 401);
+  }
+  return profile;
+}
+
 async function googleAuthRoute(ctx) {
   needPost(ctx);
   auth.requireCsrf(ctx);
@@ -87,19 +141,26 @@ async function googleAuthRoute(ctx) {
   if (!/\.apps\.googleusercontent\.com$/i.test(clientId)) {
     throw new ApiError('Google sign-in is not configured with a valid OAuth client ID.', 503);
   }
-  const credential = str(ctx.body.credential).trim();
-  if (!credential || credential.length > 12000) throw new ApiError('A Google credential is required.', 422);
+  const accessToken = str(ctx.body.access_token).trim();
+  const credential = str(ctx.body.id_token || ctx.body.credential).trim();
+  if ((accessToken && credential) || (!accessToken && !credential)
+    || accessToken.length > 12000 || credential.length > 12000) {
+    throw new ApiError('Provide one valid Google access token or ID token.', 422);
+  }
 
   let payload;
-  try {
-    const ticket = await googleOAuthClient.verifyIdToken({ idToken: credential, audience: clientId });
-    payload = ticket.getPayload();
-  } catch (error) {
-    if (error.response?.status === 400 || error.response?.status === 401
-      || /invalid token|token expired|token used too early|wrong recipient|audience|signature|no pem found|wrong number of segments/i.test(String(error.message))) {
-      throw new ApiError('Google credential is invalid or expired. Please try again.', 401);
+  if (accessToken) {
+    payload = await googleUserInfoFromAccessToken(accessToken, clientId);
+  } else {
+    try {
+      const ticket = await googleOAuthClient.verifyIdToken({ idToken: credential, audience: clientId });
+      payload = ticket.getPayload();
+    } catch (error) {
+      if (isInvalidGoogleTokenError(error)) {
+        throw new ApiError('Google credential is invalid or expired. Please try again.', 401);
+      }
+      throw new ApiError('Google sign-in is temporarily unavailable. Please try again.', 503);
     }
-    throw new ApiError('Google sign-in is temporarily unavailable. Please try again.', 503);
   }
   if (!payload?.sub || !payload.email || payload.email_verified !== true || !auth.validEmail(payload.email)) {
     throw new ApiError('Google must provide a verified email address to sign in.', 401);
