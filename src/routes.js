@@ -482,8 +482,10 @@ async function catalogRoute(ctx) {
       return ok({ items });
     }
     case 'upcoming': {
-      const result = await t.getUpcomingMovies(page, limit);
-      return ok(await catalogResponse(result.results, 'movie', result.total_pages, page));
+      const result = media === 'tv'
+        ? await t.getUpcomingTV(page, limit)
+        : await t.getUpcomingMovies(page, limit);
+      return ok(await catalogResponse(result.results, media, result.total_pages, page));
     }
     case 'hero': return ok({ slides: decorate((await t.getTrendingMovies('week', 12)).results, 'movie') });
     default: throw new ApiError('Unknown catalog type.', 400);
@@ -1061,6 +1063,60 @@ async function adminUsers(ctx) {
 
 async function adminUpload(ctx) {
   await auth.requireAdmin(ctx); needPost(ctx); auth.requireCsrf(ctx);
+  if (str(ctx.body.action) === 'delete-video') {
+    const slug = str(ctx.body.slug).trim();
+    const url = str(ctx.body.url).trim();
+    const catalog = await store.readCatalog();
+    const entry = catalog.get(slug);
+    if (!entry || !url) throw new ApiError('Video source not found.', 404);
+
+    const updated = { ...entry, episodes: { ...(entry.episodes || {}) } };
+    let removed = false;
+    Object.keys(updated.episodes).forEach((label) => {
+      if (updated.episodes[label] === url) {
+        delete updated.episodes[label];
+        removed = true;
+      }
+    });
+    if (Array.isArray(updated.agasobanuye_episodes)) {
+      const remaining = updated.agasobanuye_episodes.filter((episode) => {
+        if (episode && episode.video_url === url) {
+          removed = true;
+          return false;
+        }
+        return true;
+      });
+      updated.agasobanuye_episodes = remaining;
+    }
+    if (!removed) throw new ApiError('Video source not found in this title.', 404);
+    if (updated.agasobanuye_video_url === url) {
+      removed = true;
+      updated.agasobanuye_video_url = updated.agasobanuye_episodes?.[0]?.video_url
+        || Object.values(updated.episodes)[0]
+        || '';
+    }
+    catalog.set(slug, updated);
+    await store.writeCatalog(catalog);
+
+    const localUpload = /^\/uploads\/videos\/([a-z0-9][a-z0-9._-]*\.(?:mp4|webm|mkv|mov|m4v))$/i.exec(url);
+    let fileDeleted = false;
+    if (localUpload) {
+      const stillUsed = [...catalog.values()].some((movie) => (
+        Object.values(movie.episodes || {}).includes(url)
+        || (movie.agasobanuye_episodes || []).some((episode) => episode?.video_url === url)
+        || movie.agasobanuye_video_url === url
+      ));
+      if (!stillUsed) {
+        try {
+          await fs.promises.unlink(path.join(store.UPLOAD_ROOT, 'videos', localUpload[1]));
+          fileDeleted = true;
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw new ApiError('Source was unlinked, but the uploaded video file could not be deleted.', 500);
+        }
+      }
+    }
+    return ok({ file_deleted: fileDeleted }, 'Video source removed from the title.');
+  }
   const kind = str(ctx.body.kind || 'video');
   if (!ctx.files.file) throw new ApiError('No file was uploaded.', 422);
   const r = kind === 'poster' ? svc.handlePoster(ctx.files.file) : await svc.handleVideo(ctx.files.file);
@@ -1103,7 +1159,11 @@ async function adminMovies(ctx) {
     return ok({ movies: [...catalog].map(([slug, e]) => ({
       slug, title: e.title || 'Untitled', tmdb_id: e.tmdb_id ?? null, media_type: e.media_type || 'movie', genre: e.genre || '',
       country: e.country || '', year: e.year || '', source: e.source || 'tmdb', poster_url: e.poster_url || null,
-      video_urls: [...new Set(Object.values(e.episodes || {}).filter((url) => typeof url === 'string' && url.trim()))],
+      video_urls: [...new Set([
+        ...Object.values(e.episodes || {}),
+        ...(Array.isArray(e.agasobanuye_episodes) ? e.agasobanuye_episodes.map((episode) => episode?.video_url) : []),
+        e.agasobanuye_video_url,
+      ].filter((url) => typeof url === 'string' && url.trim()))],
       episode_count: e.agasobanuye_episodes?.length || Object.keys(e.episodes || {}).length,
       is_agasobanuye: e.is_agasobanuye !== false && (!!e.agasobanuye_episodes?.length || Object.keys(e.episodes || {}).length > 0),
       interpreter: e.interpreter || '', use_vidsrc: !!e.use_vidsrc })) });
@@ -1121,6 +1181,12 @@ async function adminMovies(ctx) {
     const episodes = store.parseEpisodeLines(str(b.episodes_text));
     let agasobanuyeVideoUrl = str(b.agasobanuye_video_url).trim();
     let agasobanuyeEpisodes = [];
+    if (isAgasobanuye && mediaType === 'movie') {
+      const partLabels = Object.keys(episodes);
+      if (partLabels.length > 100) errors.push('Agasobanuye movies can have up to 100 embed parts.');
+      if (partLabels.some((label) => [...label].length > 120)) errors.push('Agasobanuye part labels must be 120 characters or fewer.');
+      if (!agasobanuyeVideoUrl) agasobanuyeVideoUrl = Object.values(episodes)[0] || '';
+    }
     if (mediaType === 'tv') {
       let submittedEpisodes = b.series_episodes ?? b.agasobanuye_episodes;
       const submittedSeriesEpisodes = submittedEpisodes !== undefined;
@@ -1190,7 +1256,7 @@ async function adminMovies(ctx) {
           if (!['http:', 'https:'].includes(new URL(agasobanuyeVideoUrl).protocol)) throw new Error();
         } catch { errors.push('Use a valid HTTP(S) video URL or upload a video file.'); }
       }
-      episodes['Full Movie'] = agasobanuyeVideoUrl;
+      if (!Object.keys(episodes).length) episodes['Full Movie'] = agasobanuyeVideoUrl;
     }
     // Validate AFTER uploads so a freshly uploaded video counts as a playable source.
     if (isAgasobanuye && mediaType === 'movie' && !agasobanuyeVideoUrl) errors.push('Provide a dubbed video URL or upload a video file.');
