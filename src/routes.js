@@ -141,6 +141,10 @@ async function googleAuthRoute(ctx) {
   if (!/\.apps\.googleusercontent\.com$/i.test(clientId)) {
     throw new ApiError('Google sign-in is not configured with a valid OAuth client ID.', 503);
   }
+  const mode = str(ctx.body.mode || 'login').trim();
+  if (!['login', 'signup'].includes(mode)) {
+    throw new ApiError('Google sign-in mode must be login or signup.', 422);
+  }
   const accessToken = str(ctx.body.access_token).trim();
   const credential = str(ctx.body.id_token || ctx.body.credential).trim();
   if ((accessToken && credential) || (!accessToken && !credential)
@@ -166,12 +170,27 @@ async function googleAuthRoute(ctx) {
     throw new ApiError('Google must provide a verified email address to sign in.', 401);
   }
 
+  const existingUser = await auth.findByGoogleSub(payload.sub) || await auth.findByEmail(payload.email);
+  if (mode === 'login' && !existingUser) {
+    const message = 'No account found for this Google email. Please sign up first.';
+    throw new ApiError(message, 404, {
+      message,
+      code: 'USER_NOT_FOUND',
+      pendingGoogleUser: {
+        email: payload.email,
+        name: payload.name || '',
+        avatar: payload.picture || '',
+        googleId: payload.sub,
+      },
+    });
+  }
+
   const user = await auth.getOrCreateGoogleUser({
     google_sub: payload.sub,
     email: payload.email,
     name: payload.name,
     avatar_url: payload.picture,
-    accept_terms: ctx.body.accept_terms === 'true',
+    accept_terms: mode === 'signup' && ctx.body.accept_terms === 'true',
   });
   auth.loginRecord(ctx, user);
   return ok({
