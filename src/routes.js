@@ -14,6 +14,19 @@ const { env } = require('./env');
 const { OAuth2Client } = require('google-auth-library');
 const cloudinary = require('cloudinary').v2;
 const googleOAuthClient = new OAuth2Client();
+const DEFAULT_OWNER_PROFILE = {
+  name: 'Ndayambaje Elyse',
+  bio: 'Founder & Web Developer of CineNova',
+  photo_url: '/images/owner.png',
+  gallery: ['/images/founder.jpg.jpeg', '/images/developer-elyse.jpg'],
+  whatsapp_number: '0792 257 855',
+  owner_instagram_url: 'https://instagram.com',
+  cinenova_instagram_url: 'https://instagram.com',
+  websites: [
+    { title: 'Lihemu Limited Shop', url: 'https://lovable.app' },
+    { title: 'CineNova', url: 'https://qd.je' },
+  ],
+};
 
 const param = (ctx, k, d = '') => (ctx.body[k] !== undefined ? ctx.body[k] : ctx.query[k] !== undefined ? ctx.query[k] : d);
 const str = (v) => (v === undefined || v === null ? '' : String(v));
@@ -464,6 +477,10 @@ async function catalogRoute(ctx) {
       })).filter((row) => row.items.length);
       return ok({ rows });
     }
+    case 'curated': {
+      const items = await cat.getLocalCatalogTitles(media);
+      return ok({ items });
+    }
     case 'upcoming': {
       const result = await t.getUpcomingMovies(page, limit);
       return ok(await catalogResponse(result.results, 'movie', result.total_pages, page));
@@ -491,9 +508,18 @@ async function watchRoute(ctx, req) {
     if (!details.id || str(details.overview).includes('Details for this title will appear here')) details = local;
   }
   const title = t.titleOf(details);
+  const counterpart = await cat.findTitleCounterpart({
+    title: entry?.title || title,
+    mediaType,
+    isAgasobanuye,
+    year: entry?.year || t.yearOf(details),
+    currentTmdbId: id,
+  });
   await svc.trackVisit(req, `watch:${mediaType}:${id}:${title}`);
 
-  const season = ctx.query.season !== undefined ? Math.max(1, num(ctx.query.season)) : 1;
+  const season = ctx.query.season !== undefined
+    ? Math.max(1, num(ctx.query.season))
+    : Math.max(1, num(entry && entry.season_number) || 1);
   const episodeParam = ctx.query.ep !== undefined ? ctx.query.ep : ctx.query.episode;
   const episodeNum = episodeParam !== undefined ? Math.max(1, num(episodeParam)) : 1;
 
@@ -535,7 +561,7 @@ async function watchRoute(ctx, req) {
         source_type: 'vidsrc', download_url: null,
       }];
     }
-  } else if (mediaType === 'tv' && isAgasobanuye) {
+  } else if (mediaType === 'tv' && (dubbedEpisodeSources.length || isAgasobanuye)) {
     const sourceEpisodes = dubbedEpisodeSources.length
       ? dubbedEpisodeSources
       : Object.entries(curated).map(([name, video_url], index) => {
@@ -582,8 +608,8 @@ async function watchRoute(ctx, req) {
     const b = num(details.budget), r = num(details.revenue);
     facts.push(['Budget', b > 0 ? usd(b) : 'Not disclosed'], ['Revenue', r > 0 ? usd(r) : 'Not disclosed']);
   } else facts.push(
-    ['Seasons', str(isAgasobanuye ? 1 : details.number_of_seasons ?? '')],
-    ['Episodes', str(isAgasobanuye ? episodeList.length : details.number_of_episodes ?? '')],
+    ['Seasons', str(isAgasobanuye || dubbedEpisodeSources.length ? season : details.number_of_seasons ?? '')],
+    ['Episodes', str(isAgasobanuye || dubbedEpisodeSources.length ? episodeList.length : details.number_of_episodes ?? '')],
   );
   facts = facts.filter((f) => str(f[1]) !== '');
 
@@ -611,7 +637,7 @@ async function watchRoute(ctx, req) {
     trailer_key: isLocal ? null : t.getTrailerKey(details), cast, facts, similar,
     vidsrc_base_url: t.cfg().vidsrc.replace(/\/+$/, ''), vidsrc_urls: vids, vidsrc_url: vids[0] || null,
     switcher_heading: switcherHeading, episode_items: episodeList, season, episode: episodeNum,
-    number_of_seasons: mediaType === 'tv' ? (isAgasobanuye ? 1 : num(details.number_of_seasons)) : 0,
+    number_of_seasons: mediaType === 'tv' ? (isAgasobanuye || dubbedEpisodeSources.length ? season : num(details.number_of_seasons)) : 0,
     seasons: mediaType === 'tv'
       ? (details.seasons || []).filter((item) => Number(item.season_number) > 0).map((item) => ({
         season_number: Number(item.season_number), name: str(item.name || ''),
@@ -621,6 +647,7 @@ async function watchRoute(ctx, req) {
     browse_href: mediaType === 'tv' ? 'series.html' : 'movies.html', browse_label: mediaType === 'tv' ? 'Series' : 'Movies',
     comments_key: `cinenova_comments_${mediaType}_${id}`, is_curated: entry !== null,
     is_agasobanuye: isAgasobanuye, interpreter: isAgasobanuye ? str(entry.interpreter) : '',
+    counterpart_watch_url: counterpart ? t.watchUrl({ id: counterpart.id }, mediaType) : null,
   });
 }
 
@@ -882,6 +909,82 @@ async function adminSettings(ctx) {
   return ok({ settings: s }, 'Settings saved.');
 }
 
+function storedOwnerProfile(value) {
+  const saved = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  return {
+    ...DEFAULT_OWNER_PROFILE,
+    ...saved,
+    gallery: Array.isArray(saved.gallery) ? saved.gallery : DEFAULT_OWNER_PROFILE.gallery,
+    websites: Array.isArray(saved.websites) ? saved.websites : DEFAULT_OWNER_PROFILE.websites,
+  };
+}
+function isProfileImageUrl(value) {
+  const url = str(value).trim();
+  if (!url || /[\u0000-\u001f]/.test(url)) return false;
+  if (url.startsWith('/') && !url.startsWith('//')) return true;
+  try { return ['http:', 'https:'].includes(new URL(url).protocol); }
+  catch { return false; }
+}
+function isProfileWebUrl(value) {
+  try { return ['http:', 'https:'].includes(new URL(str(value).trim()).protocol); }
+  catch { return false; }
+}
+function parseProfileList(value, label, maximum) {
+  let items = value;
+  if (typeof items === 'string') {
+    try { items = JSON.parse(items); }
+    catch { throw new ApiError(`${label} must be valid JSON.`, 422); }
+  }
+  if (!Array.isArray(items) || items.length > maximum) {
+    throw new ApiError(`${label} must contain no more than ${maximum} items.`, 422);
+  }
+  return items;
+}
+async function ownerProfile(ctx) {
+  needGet(ctx);
+  return ok({ profile: storedOwnerProfile(await store.readJson('owner-profile.json', {})) });
+}
+async function adminOwnerProfile(ctx) {
+  await auth.requireAdmin(ctx);
+  if (ctx.method === 'GET') {
+    return ok({ profile: storedOwnerProfile(await store.readJson('owner-profile.json', {})) });
+  }
+  needPost(ctx);
+  auth.requireCsrf(ctx);
+  const name = str(ctx.body.name).trim();
+  const bio = str(ctx.body.bio).trim();
+  const photoUrl = str(ctx.body.photo_url).trim() || DEFAULT_OWNER_PROFILE.photo_url;
+  const whatsappNumber = str(ctx.body.whatsapp_number).trim();
+  const errors = [];
+  if (!name || name.length > 120) errors.push('Owner name is required and must be 120 characters or fewer.');
+  if (bio.length > 400) errors.push('Owner bio must be 400 characters or fewer.');
+  if (whatsappNumber.length > 40) errors.push('WhatsApp number must be 40 characters or fewer.');
+  if (!isProfileImageUrl(photoUrl)) errors.push('Main profile photo must be a valid HTTP(S) URL or a site-relative image path.');
+
+  const gallery = parseProfileList(ctx.body.gallery, 'Gallery', 20).map((value) => str(value).trim()).filter(Boolean);
+  if (gallery.some((url) => !isProfileImageUrl(url))) errors.push('Every gallery photo must be a valid HTTP(S) URL or site-relative image path.');
+  const websites = parseProfileList(ctx.body.websites, 'Website links', 12).map((item) => ({
+    title: str(item && item.title).trim(),
+    url: str(item && item.url).trim(),
+  })).filter((item) => item.title || item.url);
+  if (websites.some((item) => !item.title || item.title.length > 100 || !isProfileWebUrl(item.url))) {
+    errors.push('Each website link needs a title and valid HTTP(S) URL.');
+  }
+  const ownerInstagramUrl = str(ctx.body.owner_instagram_url).trim();
+  const cinenovaInstagramUrl = str(ctx.body.cinenova_instagram_url).trim();
+  for (const [label, url] of [['Owner Instagram', ownerInstagramUrl], ['CineNova Instagram', cinenovaInstagramUrl]]) {
+    if (url && !isProfileWebUrl(url)) errors.push(`${label} must be a valid HTTP(S) URL.`);
+  }
+  if (errors.length) throw new ApiError(errors.join(' '), 422, { errors });
+
+  const profile = {
+    name, bio, photo_url: photoUrl, gallery, whatsapp_number: whatsappNumber,
+    owner_instagram_url: ownerInstagramUrl, cinenova_instagram_url: cinenovaInstagramUrl, websites,
+  };
+  await store.writeJson('owner-profile.json', profile);
+  return ok({ profile }, 'Owner profile saved.');
+}
+
 async function adminUsers(ctx) {
   const me = await auth.requireAdmin(ctx);
   const action = str(param(ctx, 'action'));
@@ -927,6 +1030,17 @@ async function adminUpload(ctx) {
 async function adminMovies(ctx) {
   const createdUploads = [];
   let catalogWriteCompleted = false;
+  const adminMovieSummary = (slug, movie) => ({
+    slug,
+    title: movie.title || 'Untitled',
+    media_type: movie.media_type || 'movie',
+    genre: movie.genre || '',
+    year: movie.year || '',
+    poster_url: movie.poster_url || null,
+    episode_count: movie.agasobanuye_episodes?.length || Object.keys(movie.episodes || {}).length,
+    is_agasobanuye: movie.is_agasobanuye !== false
+      && (!!movie.agasobanuye_episodes?.length || Object.keys(movie.episodes || {}).length > 0),
+  });
   try {
   await auth.requireAdmin(ctx);
   const action = str(param(ctx, 'action'));
@@ -940,6 +1054,7 @@ async function adminMovies(ctx) {
         && (!!e.agasobanuye_episodes?.length || Object.keys(e.episodes || {}).length > 0);
       e.agasobanuye_video_url = e.agasobanuye_video_url || Object.values(e.episodes || {})[0] || '';
       e.agasobanuye_episodes = Array.isArray(e.agasobanuye_episodes) ? e.agasobanuye_episodes : [];
+      e.season_number = Math.max(1, num(e.season_number) || 1);
       e.episodes_text = store.episodesToLines(e.episodes || {});
       return ok({ movie: e });
     }
@@ -963,12 +1078,14 @@ async function adminMovies(ctx) {
     const episodes = store.parseEpisodeLines(str(b.episodes_text));
     let agasobanuyeVideoUrl = str(b.agasobanuye_video_url).trim();
     let agasobanuyeEpisodes = [];
-    if (isAgasobanuye && mediaType === 'tv') {
-      let submittedEpisodes = b.agasobanuye_episodes;
+    if (mediaType === 'tv') {
+      let submittedEpisodes = b.series_episodes ?? b.agasobanuye_episodes;
+      const submittedSeriesEpisodes = submittedEpisodes !== undefined;
       if (typeof submittedEpisodes === 'string') {
         try { submittedEpisodes = JSON.parse(submittedEpisodes); }
         catch { errors.push('Series episodes must be valid JSON.'); submittedEpisodes = []; }
       }
+      if (submittedEpisodes === undefined && !isAgasobanuye) submittedEpisodes = [];
       if (!Array.isArray(submittedEpisodes) || submittedEpisodes.length > 100) {
         errors.push('Series episodes must be a list of up to 100 items.');
         submittedEpisodes = [];
@@ -1003,7 +1120,8 @@ async function adminMovies(ctx) {
           episodes[episodeTitle || `Episode ${index + 1}`] = videoUrl;
         }
       }
-      if (!agasobanuyeEpisodes.length) errors.push('Add at least one playable episode for an Agasobanuye series.');
+      if (submittedSeriesEpisodes && !agasobanuyeEpisodes.length) errors.push('Add at least one playable episode for this series.');
+      if (isAgasobanuye && !agasobanuyeEpisodes.length) errors.push('Add at least one playable episode for an Agasobanuye series.');
     }
     let posterUrl = null;
     if (ctx.files.poster_file) {
@@ -1038,11 +1156,12 @@ async function adminMovies(ctx) {
     return { errors, entry: {
       title, tmdb_id: source === 'local' && tmdbId <= 0 ? null : tmdbId, source, media_type: mediaType,
       genre: str(b.genre).trim(), country: str(b.country).trim(), year: str(b.year).trim(),
+      season_number: mediaType === 'tv' ? Math.max(1, num(b.season_number) || 1) : 1,
       rating: parseFloat(b.rating) || 0, description: str(b.description).trim(),
       poster_url: svc.resolvePoster(b.poster_url, posterUrl), use_vidsrc: useVidsrc, episodes,
       is_agasobanuye: isAgasobanuye, interpreter: isAgasobanuye ? str(b.interpreter).trim() : '',
       agasobanuye_video_url: isAgasobanuye && mediaType === 'movie' ? agasobanuyeVideoUrl : '',
-      agasobanuye_episodes: isAgasobanuye && mediaType === 'tv' ? agasobanuyeEpisodes : [],
+      agasobanuye_episodes: mediaType === 'tv' ? agasobanuyeEpisodes : [],
     } };
     }
 
@@ -1056,7 +1175,7 @@ async function adminMovies(ctx) {
     if (catalog.has(slug)) slug += '-' + require('crypto').randomBytes(2).toString('hex');
     catalog.set(slug, entry); await store.writeCatalog(catalog); catalogWriteCompleted = true;
     try { await svc.addUpdate(`New ${entry.media_type === 'tv' ? 'series' : 'movie'} added: ${entry.title}`, slug, entry.title); } catch { /* never block publishing */ }
-    return ok({ slug }, 'Title added to the catalog.');
+    return ok({ slug, movie: adminMovieSummary(slug, entry) }, 'Title added to the catalog.');
     }
     if (action === 'update') {
     const slug = str(ctx.body.slug);
@@ -1077,7 +1196,7 @@ async function adminMovies(ctx) {
     if (!entry.tmdb_id) entry.tmdb_id = old.tmdb_id || store.syntheticId(slug);
     if (!entry.poster_url) entry.poster_url = old.poster_url || null;
     catalog.set(slug, entry); await store.writeCatalog(catalog); catalogWriteCompleted = true;
-    return { success: true, message: 'Title updated.' };
+    return ok({ slug, movie: adminMovieSummary(slug, entry) }, 'Title updated.');
     }
     if (action === 'duplicate') {
     const slug = str(ctx.body.slug);
@@ -1094,7 +1213,13 @@ async function adminMovies(ctx) {
     await store.writeCatalog(rebuilt);
     return ok({ slug: newSlug, title: copy.title }, 'Title duplicated.');
     }
-    if (action === 'delete') { catalog.delete(str(ctx.body.slug)); await store.writeCatalog(catalog); return { success: true, message: 'Title removed from the catalog.' }; }
+    if (action === 'delete') {
+      const slug = str(ctx.body.slug);
+      if (!catalog.has(slug)) throw new ApiError('Title not found.', 404);
+      catalog.delete(slug);
+      await store.writeCatalog(catalog);
+      return { success: true, message: 'Title removed from the catalog.' };
+    }
     if (action === 'toggle_vidsrc') {
     const slug = str(ctx.body.slug);
     if (!catalog.has(slug)) throw new ApiError('Title not found.', 404);
@@ -1120,9 +1245,10 @@ async function adminMovies(ctx) {
 
 module.exports = {
   'auth': authRoute, 'auth/google': googleAuthRoute, 'auth/profile': authProfileRoute,
-  'catalog': catalogRoute, 'watch': watchRoute, 'updates': updatesRoute,
+  'catalog': catalogRoute, 'watch': watchRoute, 'owner-profile': ownerProfile, 'updates': updatesRoute,
   'newsletter': newsletterRoute, 'track': trackRoute, 'watchlist': watchlistRoute,
   'watch-progress': watchProgressRoute, 'comments': commentsRoute,
   'admin/dashboard': adminDashboard, 'admin/categories': adminCategories, 'admin/countries': adminCountries,
-  'admin/settings': adminSettings, 'admin/users': adminUsers, 'admin/upload': adminUpload, 'admin/movies': adminMovies,
+  'admin/settings': adminSettings, 'admin/owner-profile': adminOwnerProfile,
+  'admin/users': adminUsers, 'admin/upload': adminUpload, 'admin/movies': adminMovies,
 };

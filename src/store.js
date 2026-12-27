@@ -26,6 +26,7 @@ const keyFor = (name) => path.basename(name, '.json');
 async function initialize() {
   const schema = fs.readFileSync(SCHEMA_FILE, 'utf8');
   await pool.query(schema);
+  await pool.query('ALTER TABLE cinenova_store ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()');
 
   for (const entry of fs.readdirSync(STORE_DIR, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;

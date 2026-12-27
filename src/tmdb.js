@@ -173,7 +173,7 @@ function isModernCatalogTitle(item) {
   const date = String(item.release_date || item.first_air_date || '');
   const year = Number.parseInt(date.slice(0, 4), 10) || Number.parseInt(String(item.year || ''), 10);
   const poster = String(item.poster_path || item.poster_url || '').trim();
-  return year >= MIN_CATALOG_YEAR && !!poster && !/via\.placeholder\.com/i.test(poster);
+  return (item.source === 'local' || year >= MIN_CATALOG_YEAR) && !!poster && !/via\.placeholder\.com/i.test(poster);
 }
 const watchUrl = (item, mediaType = 'movie') =>
   `watch.html?id=${parseInt(item.id ?? item.tmdb_id ?? 0, 10) || 0}&type=${mediaType === 'tv' ? 'tv' : 'movie'}`;

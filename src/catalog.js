@@ -14,6 +14,77 @@ async function findEmbedCatalogEntry(tmdbId, mediaType) {
   return found;
 }
 
+function normalizeTitle(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function hasVideoSource(entry) {
+  return Object.values(entry.episodes || {}).some((url) => String(url || '').trim())
+    || (Array.isArray(entry.agasobanuye_episodes)
+      && entry.agasobanuye_episodes.some((episode) => String(episode.video_url || '').trim()));
+}
+
+function isDubbedEntry(entry) {
+  return entry.is_agasobanuye !== false && hasVideoSource(entry);
+}
+
+async function findTitleCounterpart({ title, mediaType, isAgasobanuye, year, currentTmdbId }) {
+  const titleKey = normalizeTitle(title);
+  if (!titleKey) return null;
+  const targetYear = Number.parseInt(String(year || ''), 10) || 0;
+  const targetId = Number.parseInt(String(currentTmdbId || ''), 10) || 0;
+  const matches = [];
+
+  for (const [slug, entry] of await loadEmbedCatalog()) {
+    if ((entry.media_type === 'tv' ? 'tv' : 'movie') !== mediaType) continue;
+    if (isDubbedEntry(entry) === isAgasobanuye) continue;
+    const sameTitle = normalizeTitle(entry.title) === titleKey;
+    const sameId = targetId > 0 && Number(entry.tmdb_id) === targetId;
+    if (!sameTitle && !sameId) continue;
+
+    const hasPlayableSource = hasVideoSource(entry)
+      || ((entry.source || 'tmdb') !== 'local' && Number(entry.tmdb_id) > 0);
+    if (!hasPlayableSource) continue;
+
+    const entryYear = Number.parseInt(String(entry.year || ''), 10) || 0;
+    matches.push({
+      slug,
+      id: Number(entry.tmdb_id) || store.syntheticId(slug),
+      yearDistance: targetYear && entryYear ? Math.abs(targetYear - entryYear) : Number.MAX_SAFE_INTEGER,
+    });
+  }
+
+  matches.sort((a, b) => a.yearDistance - b.yearDistance);
+  if (matches.length) return matches[0];
+  if (!isAgasobanuye) return null;
+
+  let search;
+  try {
+    search = await t.searchTitles(mediaType, title, 1);
+  } catch (error) {
+    console.warn('Could not search TMDB for the original version:', error.message);
+    return null;
+  }
+  const tmdbMatches = (search.results || [])
+    .filter((item) => normalizeTitle(t.titleOf(item)) === titleKey)
+    .map((item) => {
+      const itemYear = Number.parseInt(t.yearOf(item), 10) || 0;
+      const hasPlayer = t.vidsrcEmbedUrls(
+        Number(item.id), mediaType,
+        mediaType === 'tv' ? 1 : null, mediaType === 'tv' ? 1 : null,
+      ).length > 0;
+      return {
+        id: Number(item.id),
+        yearDistance: targetYear && itemYear ? Math.abs(targetYear - itemYear) : Number.MAX_SAFE_INTEGER,
+        hasPlayer,
+      };
+    })
+    .filter((item) => item.id > 0 && item.hasPlayer)
+    .sort((a, b) => a.yearDistance - b.yearDistance);
+  return tmdbMatches[0] || null;
+}
+
 async function getAgasobanuyeData() {
   const grouped = new Map();
   let catalogOrder = 0;
@@ -65,18 +136,33 @@ async function enrichCuratedMovie(movie) {
   if (year === '' && movie.year) year = String(movie.year);
   return {
     id: tmdbId, tmdb_id: tmdbId, media_type: mediaType,
+    source: movie.source || 'tmdb',
     title: isLocal ? title : (t.titleOf(details) || title),
     overview: movie.description || details.overview || 'No description available.',
     poster_path: movie.poster_url || details.poster_path || null,
     backdrop_path: details.backdrop_path || null,
     vote_average: movie.rating ? Number(movie.rating) : Number(details.vote_average || 0),
-    year, country: movie.country || '', trailer_key: trailerKey,
+    year, country: movie.country || '', genre: movie.genre || '', genre_name: movie.genre || '', trailer_key: trailerKey,
     episodes: movie.episodes || {}, agasobanuye_episodes: movie.agasobanuye_episodes || [],
     interpreter: movie.interpreter || '', is_agasobanuye: movie.is_agasobanuye !== false,
     uploaded_at: movie.uploaded_at || movie.created_at || null,
     catalog_order: movie.catalog_order,
     slug: movie.slug || null, is_tv: mediaType === 'tv',
   };
+}
+
+async function getLocalCatalogTitles(mediaType) {
+  const entries = [...await loadEmbedCatalog()]
+    .filter(([, movie]) => (movie.media_type === 'tv' ? 'tv' : 'movie') === mediaType
+      && movie.source === 'local');
+  return Promise.all(entries.map(async ([slug, movie], catalogOrder) => {
+    const item = await enrichCuratedMovie({ ...movie, slug, catalog_order: catalogOrder });
+    return {
+      ...item,
+      poster_url: t.getPosterUrl(item.poster_path || null),
+      watch_url: t.watchUrl({ id: item.id }, mediaType),
+    };
+  }));
 }
 
 async function getAgasobanuyeMovies() {
@@ -92,4 +178,7 @@ async function getAgasobanuyeMovies() {
   return out; // ordered [genre, items[]]
 }
 
-module.exports = { findEmbedCatalogEntry, buildLocalTitleDetails, getAgasobanuyeMovies, enrichCuratedMovie };
+module.exports = {
+  findEmbedCatalogEntry, findTitleCounterpart, buildLocalTitleDetails,
+  getAgasobanuyeMovies, getLocalCatalogTitles, enrichCuratedMovie,
+};
