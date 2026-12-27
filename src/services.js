@@ -107,18 +107,19 @@ async function initialize() {
   }
 }
 
-async function trackVisit(req, visitPath) {
+async function trackVisit(req, visitPath, userId = null) {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   const ua = String(req.headers['user-agent'] || '');
   let ref = null;
   try { ref = req.headers.referer ? new URL(req.headers.referer).host : null; } catch { /* ignore */ }
   await pool.query(
-    `INSERT INTO cinenova_visits (path, ip_hash, device, browser, referrer)
-     VALUES ($1, $2, $3, $4, $5)`,
+    `INSERT INTO cinenova_visits (path, ip_hash, device, browser, referrer, user_id)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
     [
       String(visitPath || '/').slice(0, 200),
       ip ? crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16) : null,
       guessDevice(ua), guessBrowser(ua), ref ? ref.slice(0, 255) : null,
+      Number.isSafeInteger(Number(userId)) && Number(userId) > 0 ? Number(userId) : null,
     ],
   );
   await pool.query(
@@ -162,6 +163,36 @@ const recentVisits = async (limit = 100) => (await pool.query(
   id: Number(row.id), path: row.path, ip_hash: row.ip_hash, device: row.device,
   browser: row.browser, referrer: row.referrer, timestamp: new Date(row.visited_at).toISOString(),
 }));
+const visitCount = async () => Number((await pool.query('SELECT count(*)::integer AS total FROM cinenova_visits')).rows[0].total);
+const deleteVisit = async (id) => (await pool.query('DELETE FROM cinenova_visits WHERE id = $1', [Number(id)])).rowCount > 0;
+const userVisits = async (userId) => (await pool.query(
+  `SELECT id, path, visited_at FROM cinenova_visits
+   WHERE user_id = $1 ORDER BY visited_at DESC, id DESC`,
+  [Number(userId)],
+)).rows.map((row) => ({ id: Number(row.id), path: row.path, timestamp: new Date(row.visited_at).toISOString() }));
+
+async function listUserMessages(userId) {
+  return (await pool.query(
+    `SELECT id, sender_role, message, created_at FROM cinenova_user_messages
+     WHERE user_id = $1 ORDER BY created_at, id`,
+    [Number(userId)],
+  )).rows.map((row) => ({
+    id: Number(row.id), sender: row.sender_role, message: row.message,
+    timestamp: new Date(row.created_at).toISOString(),
+  }));
+}
+async function addUserMessage(userId, senderRole, message) {
+  const result = await pool.query(
+    `INSERT INTO cinenova_user_messages (user_id, sender_role, message)
+     VALUES ($1, $2, $3) RETURNING id, sender_role, message, created_at`,
+    [Number(userId), senderRole, message],
+  );
+  const row = result.rows[0];
+  return {
+    id: Number(row.id), sender: row.sender_role, message: row.message,
+    timestamp: new Date(row.created_at).toISOString(),
+  };
+}
 
 // ---------- newsletter ----------
 async function subscribe(email) {
@@ -429,7 +460,8 @@ function handlePoster(file) {
 const resolvePoster = (pasted, uploaded) => uploaded || (String(pasted || '').trim() || null);
 
 module.exports = {
-  initialize, trackVisit, analyticsSummary, recentVisits, visits, subscribe, latestUpdates, addUpdate,
+  initialize, trackVisit, analyticsSummary, recentVisits, visitCount, deleteVisit, userVisits,
+  listUserMessages, addUserMessage, visits, subscribe, latestUpdates, addUpdate,
   listWatchlist, saveWatchlistItem, syncWatchlist, deleteWatchlistItem,
   listWatchProgress, saveWatchProgress, syncWatchProgress, deleteWatchProgress, clearWatchProgress, listComments, addComment,
   handleVideo, handlePoster, resolvePoster, fmtBytes,

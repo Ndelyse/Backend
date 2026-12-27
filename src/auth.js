@@ -98,6 +98,14 @@ async function initialize() {
 }
 
 const readUsers = async () => (await pool.query('SELECT * FROM cinenova_users ORDER BY id')).rows.map(dbUser);
+const readUsersWithActivity = async () => (await pool.query(
+  `SELECT u.*, EXISTS (
+     SELECT 1 FROM cinenova_sessions s
+     WHERE s.user_id = u.id AND s.expires_at > now()
+       AND s.touched_at > now() - interval '5 minutes'
+   ) AS is_online
+   FROM cinenova_users u ORDER BY u.id`,
+)).rows.map((row) => ({ ...dbUser(row), is_online: row.is_online }));
 const findByUsername = async (username) => dbUser((await pool.query(
   'SELECT * FROM cinenova_users WHERE lower(username) = lower($1) LIMIT 1', [String(username)],
 )).rows[0]);
@@ -413,7 +421,7 @@ function requireCsrf(ctx) {
 }
 
 module.exports = {
-  initialize, hashPassword, verifyPassword, readUsers, findByUsername, findByEmail, findByGoogleSub, findById,
+  initialize, hashPassword, verifyPassword, readUsers, readUsersWithActivity, findByUsername, findByEmail, findByGoogleSub, findById,
   insertUser, createUser, seedAdmin, updateUser, deleteUser, validEmail, register, getOrCreateGoogleUser, publicUser,
   loadSession, saveSession, startSession, currentUser, loginRecord, destroySession, lockoutRemaining,
   attemptLogin, csrfToken, csrfValid, safeReturnUrl, requireLogin, requireAdmin, requireCsrf, COOKIE,

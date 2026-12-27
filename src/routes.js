@@ -813,7 +813,21 @@ async function newsletterRoute(ctx) {
       message: r.created ? 'You are subscribed to CineNova movie updates.' : 'This email is already subscribed to CineNova updates.' };
   } catch { throw new ApiError('Could not save your subscription. Please try again.', 500); }
 }
-async function trackRoute(ctx, req) { needPost(ctx); await svc.trackVisit(req, str(ctx.body.path || '/').slice(0, 200)); return { success: true }; }
+async function trackRoute(ctx, req) {
+  needPost(ctx);
+  const user = await auth.currentUser(ctx);
+  await svc.trackVisit(req, str(ctx.body.path || '/').slice(0, 200), user?.id);
+  return { success: true };
+}
+
+async function messagesRoute(ctx) {
+  const user = await auth.requireLogin(ctx);
+  if (ctx.method === 'GET') return ok({ messages: await svc.listUserMessages(user.id) });
+  needPost(ctx); auth.requireCsrf(ctx);
+  const message = str(ctx.body.message).trim();
+  if (!message || message.length > 1000) throw new ApiError('Message is required and must be 1000 characters or fewer.', 422);
+  return ok({ message: await svc.addUserMessage(user.id, 'user', message) }, 'Reply sent.');
+}
 
 // ============ admin ============
 const SITE = { site_name: 'CineNova', tagline: 'Stream the Future of Entertainment',
@@ -821,7 +835,14 @@ const SITE = { site_name: 'CineNova', tagline: 'Stream the Future of Entertainme
   maintenance_mode: false, contact_email: 'support@cinenova.example', tmdb_enabled: true };
 
 async function adminDashboard(ctx) {
-  await auth.requireAdmin(ctx); needGet(ctx);
+  await auth.requireAdmin(ctx);
+  if (ctx.method === 'POST') {
+    auth.requireCsrf(ctx);
+    if (str(ctx.body.action) !== 'delete_visit') throw new ApiError('Unknown action.', 400);
+    if (!await svc.deleteVisit(num(ctx.body.id))) throw new ApiError('Visitor record not found.', 404);
+    return { success: true, message: 'Visitor record removed.' };
+  }
+  needGet(ctx);
   const view = str(ctx.query.view || 'summary');
   if (view === 'summary') {
     const catalog = await store.readCatalog(), all = await svc.visits(), today = new Date().toISOString().slice(0, 10);
@@ -835,7 +856,10 @@ async function adminDashboard(ctx) {
     });
   }
   if (view === 'analytics') return ok(await svc.analyticsSummary(Math.max(1, Math.min(365, num(ctx.query.days ?? 30) || 30))));
-  if (view === 'visitors') return ok({ visits: await svc.recentVisits(Math.max(1, Math.min(500, num(ctx.query.limit ?? 100) || 100))) });
+  if (view === 'visitors') return ok({
+    visits: await svc.recentVisits(Math.max(1, Math.min(500, num(ctx.query.limit ?? 100) || 100))),
+    total_visitors: await svc.visitCount(),
+  });
   if (view === 'system') {
     const fs = require('fs');
     const writable = (p) => { try { fs.mkdirSync(p, { recursive: true }); fs.accessSync(p, fs.constants.W_OK); return true; } catch { return false; } };
@@ -988,9 +1012,27 @@ async function adminOwnerProfile(ctx) {
 async function adminUsers(ctx) {
   const me = await auth.requireAdmin(ctx);
   const action = str(param(ctx, 'action'));
-  if (ctx.method === 'GET') return ok({ users: (await auth.readUsers()).map(({ password_hash, google_sub, ...u }) => u) });
+  if (ctx.method === 'GET') {
+    const id = num(ctx.query.id);
+    if (action === 'visits') {
+      if (!await auth.findById(id)) throw new ApiError('User not found.', 404);
+      const visits = await svc.userVisits(id);
+      return ok({ visits, total_visits: visits.length });
+    }
+    if (action === 'messages') {
+      if (!await auth.findById(id)) throw new ApiError('User not found.', 404);
+      return ok({ messages: await svc.listUserMessages(id) });
+    }
+    return ok({ users: await auth.readUsersWithActivity() });
+  }
   needPost(ctx); auth.requireCsrf(ctx);
   const id = num(ctx.body.id);
+  if (action === 'send-message') {
+    if (!await auth.findById(id)) throw new ApiError('User not found.', 404);
+    const message = str(ctx.body.message).trim();
+    if (!message || message.length > 1000) throw new ApiError('Message is required and must be 1000 characters or fewer.', 422);
+    return ok({ message: await svc.addUserMessage(id, 'admin', message) }, 'Message sent.');
+  }
   if (action === 'update') {
     if (id === Number(me.id) && ctx.body.role !== 'admin') throw new ApiError('You cannot remove your own admin role.', 422);
     const changes = {};
@@ -1061,6 +1103,7 @@ async function adminMovies(ctx) {
     return ok({ movies: [...catalog].map(([slug, e]) => ({
       slug, title: e.title || 'Untitled', tmdb_id: e.tmdb_id ?? null, media_type: e.media_type || 'movie', genre: e.genre || '',
       country: e.country || '', year: e.year || '', source: e.source || 'tmdb', poster_url: e.poster_url || null,
+      video_urls: [...new Set(Object.values(e.episodes || {}).filter((url) => typeof url === 'string' && url.trim()))],
       episode_count: e.agasobanuye_episodes?.length || Object.keys(e.episodes || {}).length,
       is_agasobanuye: e.is_agasobanuye !== false && (!!e.agasobanuye_episodes?.length || Object.keys(e.episodes || {}).length > 0),
       interpreter: e.interpreter || '', use_vidsrc: !!e.use_vidsrc })) });
@@ -1247,7 +1290,7 @@ module.exports = {
   'auth': authRoute, 'auth/google': googleAuthRoute, 'auth/profile': authProfileRoute,
   'catalog': catalogRoute, 'watch': watchRoute, 'owner-profile': ownerProfile, 'updates': updatesRoute,
   'newsletter': newsletterRoute, 'track': trackRoute, 'watchlist': watchlistRoute,
-  'watch-progress': watchProgressRoute, 'comments': commentsRoute,
+  'watch-progress': watchProgressRoute, 'comments': commentsRoute, 'messages': messagesRoute,
   'admin/dashboard': adminDashboard, 'admin/categories': adminCategories, 'admin/countries': adminCountries,
   'admin/settings': adminSettings, 'admin/owner-profile': adminOwnerProfile,
   'admin/users': adminUsers, 'admin/upload': adminUpload, 'admin/movies': adminMovies,
