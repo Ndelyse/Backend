@@ -12,6 +12,26 @@ const { pool } = require('./database');
 const MAX_ROWS = 5000;
 const guessDevice = (ua) => { ua = ua.toLowerCase(); if (ua.includes('ipad') || ua.includes('tablet')) return 'Tablet'; if (ua.includes('mobi') || ua.includes('android') || ua.includes('iphone')) return 'Mobile'; return ua === '' ? 'Unknown' : 'Desktop'; };
 const guessBrowser = (ua) => { ua = ua.toLowerCase(); if (ua.includes('edg/')) return 'Edge'; if (ua.includes('chrome/') && !ua.includes('chromium')) return 'Chrome'; if (ua.includes('firefox/')) return 'Firefox'; if (ua.includes('safari/') && !ua.includes('chrome')) return 'Safari'; return ua === '' ? 'Unknown' : 'Other'; };
+function locationHeader(req, names) {
+  for (const name of names) {
+    const value = req.headers[name];
+    if (typeof value !== 'string' || !value.trim()) continue;
+    let normalized = value.trim();
+    try { normalized = decodeURIComponent(normalized); } catch { /* use the original header value */ }
+    normalized = normalized.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    if (normalized) return normalized.slice(0, 100);
+  }
+  return null;
+}
+function visitorLocation(req) {
+  const city = locationHeader(req, ['cf-ipcity', 'x-vercel-ip-city', 'x-appengine-city']);
+  let country = locationHeader(req, ['cf-ipcountry', 'x-vercel-ip-country', 'x-appengine-country']);
+  if (country && /^[a-z]{2}$/i.test(country) && !['XX', 'T1'].includes(country.toUpperCase())) {
+    try { country = new Intl.DisplayNames(['en'], { type: 'region' }).of(country.toUpperCase()) || country; }
+    catch { /* keep the country code when the runtime lacks a display name */ }
+  } else if (country && ['XX', 'T1'].includes(country.toUpperCase())) country = null;
+  return { city, country };
+}
 
 async function initialize() {
   const migrations = [
@@ -110,16 +130,18 @@ async function initialize() {
 async function trackVisit(req, visitPath, userId = null) {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   const ua = String(req.headers['user-agent'] || '');
+  const location = visitorLocation(req);
   let ref = null;
   try { ref = req.headers.referer ? new URL(req.headers.referer).host : null; } catch { /* ignore */ }
   await pool.query(
-    `INSERT INTO cinenova_visits (path, ip_hash, device, browser, referrer, user_id)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
+    `INSERT INTO cinenova_visits (path, ip_hash, device, browser, referrer, user_id, city, country)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
     [
       String(visitPath || '/').slice(0, 200),
       ip ? crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16) : null,
       guessDevice(ua), guessBrowser(ua), ref ? ref.slice(0, 255) : null,
       Number.isSafeInteger(Number(userId)) && Number(userId) > 0 ? Number(userId) : null,
+      location.city, location.country,
     ],
   );
   await pool.query(
@@ -156,12 +178,14 @@ async function analyticsSummary(days = 30) {
   };
 }
 const recentVisits = async (limit = 100) => (await pool.query(
-  `SELECT id, path, ip_hash, device, browser, referrer, visited_at
+  `SELECT id, path, ip_hash, device, browser, referrer, city, country, visited_at
    FROM cinenova_visits ORDER BY visited_at DESC, id DESC LIMIT $1`,
   [Math.max(1, Math.min(500, Number(limit) || 100))],
 )).rows.map((row) => ({
   id: Number(row.id), path: row.path, ip_hash: row.ip_hash, device: row.device,
-  browser: row.browser, referrer: row.referrer, timestamp: new Date(row.visited_at).toISOString(),
+  browser: row.browser, referrer: row.referrer, city: row.city, country: row.country,
+  location: [row.city, row.country].filter(Boolean).join(', ') || 'Unknown',
+  timestamp: new Date(row.visited_at).toISOString(),
 }));
 const visitCount = async () => Number((await pool.query('SELECT count(*)::integer AS total FROM cinenova_visits')).rows[0].total);
 const deleteVisit = async (id) => (await pool.query('DELETE FROM cinenova_visits WHERE id = $1', [Number(id)])).rowCount > 0;
@@ -173,26 +197,142 @@ const userVisits = async (userId) => (await pool.query(
 
 async function listUserMessages(userId) {
   return (await pool.query(
-    `SELECT id, sender_role, message, created_at FROM cinenova_user_messages
-     WHERE user_id = $1 ORDER BY created_at, id`,
+    `SELECT m.id, m.sender_role, m.message, m.created_at, m.user_read_at
+     FROM cinenova_user_messages m
+     LEFT JOIN cinenova_user_dismissals d
+       ON d.user_id = m.user_id AND d.item_type = 'message' AND d.item_id = m.id
+     WHERE m.user_id = $1 AND d.item_id IS NULL
+     ORDER BY m.created_at, m.id`,
     [Number(userId)],
   )).rows.map((row) => ({
     id: Number(row.id), sender: row.sender_role, message: row.message,
     timestamp: new Date(row.created_at).toISOString(),
+    unread: row.sender_role === 'admin' && !row.user_read_at,
   }));
 }
 async function addUserMessage(userId, senderRole, message) {
   const result = await pool.query(
-    `INSERT INTO cinenova_user_messages (user_id, sender_role, message)
-     VALUES ($1, $2, $3) RETURNING id, sender_role, message, created_at`,
+    `INSERT INTO cinenova_user_messages (user_id, sender_role, message, admin_read_at, user_read_at)
+     VALUES ($1, $2, $3,
+       CASE WHEN $2 = 'user' THEN NULL ELSE now() END,
+       CASE WHEN $2 = 'admin' THEN NULL ELSE now() END)
+     RETURNING id, sender_role, message, created_at, user_read_at`,
     [Number(userId), senderRole, message],
   );
   const row = result.rows[0];
   return {
     id: Number(row.id), sender: row.sender_role, message: row.message,
     timestamp: new Date(row.created_at).toISOString(),
+    unread: row.sender_role === 'admin' && !row.user_read_at,
   };
 }
+const userUnreadMessageCount = async (userId) => Number((await pool.query(
+  `SELECT count(*)::integer AS total FROM cinenova_user_messages
+   WHERE user_id = $1 AND sender_role = 'admin' AND user_read_at IS NULL`,
+  [Number(userId)],
+)).rows[0].total);
+const markUserMessagesRead = async (userId) => (await pool.query(
+  `UPDATE cinenova_user_messages SET user_read_at = now()
+   WHERE user_id = $1 AND sender_role = 'admin' AND user_read_at IS NULL`,
+  [Number(userId)],
+)).rowCount;
+async function dismissUserItem(userId, itemType, itemId) {
+  const id = Number(itemId);
+  const exists = itemType === 'update'
+    ? await pool.query('SELECT 1 FROM cinenova_updates WHERE id = $1', [id])
+    : await pool.query('SELECT 1 FROM cinenova_user_messages WHERE id = $1 AND user_id = $2', [id, Number(userId)]);
+  if (!exists.rowCount) return false;
+  await pool.query(
+    `INSERT INTO cinenova_user_dismissals (user_id, item_type, item_id)
+     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+    [Number(userId), itemType, id],
+  );
+  if (itemType === 'message') {
+    await pool.query(
+      `UPDATE cinenova_user_messages SET user_read_at = COALESCE(user_read_at, now())
+       WHERE id = $1 AND user_id = $2 AND sender_role = 'admin'`,
+      [id, Number(userId)],
+    );
+  }
+  return true;
+}
+
+async function adminInbox() {
+  const messageRows = (await pool.query(
+    `SELECT m.id, m.user_id, u.username, u.name AS user_name,
+            m.sender_role, m.message, m.created_at, m.admin_read_at
+     FROM cinenova_user_messages m
+     JOIN cinenova_users u ON u.id = m.user_id
+     ORDER BY m.created_at DESC, m.id DESC`,
+  )).rows;
+  const threadMap = new Map();
+  for (const row of messageRows) {
+    const userId = Number(row.user_id);
+    if (!threadMap.has(userId)) {
+      threadMap.set(userId, {
+        user: { id: userId, username: row.username, name: row.user_name },
+        messages: [],
+      });
+    }
+    threadMap.get(userId).messages.push({
+      id: Number(row.id), sender: row.sender_role, message: row.message,
+      timestamp: new Date(row.created_at).toISOString(),
+      unread: row.sender_role === 'user' && !row.admin_read_at,
+    });
+  }
+  const threads = [...threadMap.values()].sort((a, b) => (
+    Date.parse(b.messages[0]?.timestamp || '') - Date.parse(a.messages[0]?.timestamp || '')
+  ));
+
+  const commentRows = (await pool.query(
+    `SELECT c.id, c.client_id, c.parent_id, c.user_id, u.username,
+            c.author_name, c.author_role, c.media_type, c.item_id,
+            c.body, c.created_at, c.admin_read_at
+     FROM cinenova_comments c
+     LEFT JOIN cinenova_users u ON u.id = c.user_id
+     ORDER BY c.created_at, c.id`,
+  )).rows;
+  const commentClientIds = new Map(commentRows.map((row) => [Number(row.id), row.client_id]));
+  const commentMap = new Map(commentRows.map((row) => [Number(row.id), {
+    id: Number(row.id), client_id: row.client_id,
+    parent_client_id: row.parent_id ? commentClientIds.get(Number(row.parent_id)) || null : null,
+    user_id: row.user_id ? Number(row.user_id) : null,
+    username: row.username || null, name: row.author_name, sender: row.author_role,
+    media_type: row.media_type, item_id: row.item_id, message: row.body,
+    timestamp: new Date(row.created_at).toISOString(),
+    unread: row.author_role === 'user' && !row.admin_read_at,
+    replies: [],
+  }]));
+  const comments = [];
+  for (const row of commentRows) {
+    const comment = commentMap.get(Number(row.id));
+    if (row.parent_id) commentMap.get(Number(row.parent_id))?.replies.push(comment);
+    else comments.push(comment);
+  }
+  return { threads, comments };
+}
+const adminUnreadCount = async () => Number((await pool.query(
+  `SELECT
+     (SELECT count(*) FROM cinenova_user_messages WHERE sender_role = 'user' AND admin_read_at IS NULL)
+     + (SELECT count(*) FROM cinenova_comments WHERE parent_id IS NULL AND author_role = 'user' AND admin_read_at IS NULL)
+     AS total`,
+)).rows[0].total);
+async function markAdminInboxRead() {
+  await pool.query(
+    `UPDATE cinenova_user_messages SET admin_read_at = now()
+     WHERE sender_role = 'user' AND admin_read_at IS NULL`,
+  );
+  await pool.query(
+    `UPDATE cinenova_comments SET admin_read_at = now()
+     WHERE parent_id IS NULL AND author_role = 'user' AND admin_read_at IS NULL`,
+  );
+}
+const deleteUserMessage = async (id) => (await pool.query(
+  'DELETE FROM cinenova_user_messages WHERE id = $1', [Number(id)],
+)).rowCount > 0;
+const deleteComment = async (id) => (await pool.query(
+  'DELETE FROM cinenova_comments WHERE id = $1', [Number(id)],
+)).rowCount > 0;
 
 // ---------- newsletter ----------
 async function subscribe(email) {
@@ -258,10 +398,16 @@ async function sendUpdate(update) {
 }
 
 // ---------- updates ----------
-async function latestUpdates(limit = 5) {
+async function latestUpdates(limit = 5, userId = null) {
   return (await pool.query(
-    'SELECT id, message, movie_slug, movie_title, created_at FROM cinenova_updates ORDER BY created_at DESC, id DESC LIMIT $1',
-    [Math.max(1, Math.min(limit, 20))],
+    `SELECT u.id, u.message, u.movie_slug, u.movie_title, u.created_at
+     FROM cinenova_updates u
+     WHERE $2::integer IS NULL OR NOT EXISTS (
+       SELECT 1 FROM cinenova_user_dismissals d
+       WHERE d.user_id = $2 AND d.item_type = 'update' AND d.item_id = u.id
+     )
+     ORDER BY u.created_at DESC, u.id DESC LIMIT $1`,
+    [Math.max(1, Math.min(limit, 20)), userId === null ? null : Number(userId)],
   )).rows.map((row) => ({ ...row, id: Number(row.id), created_at: new Date(row.created_at).toISOString() }));
 }
 async function addUpdate(message, movieSlug = null, movieTitle = null) {
@@ -275,6 +421,9 @@ async function addUpdate(message, movieSlug = null, movieTitle = null) {
   catch (e) { item.delivery = { recipients: 0, sent: 0, failed: 0, mail_configured: false, error: e.message }; }
   return item;
 }
+const deleteUpdate = async (id) => (await pool.query(
+  'DELETE FROM cinenova_updates WHERE id = $1', [Number(id)],
+)).rowCount > 0;
 
 // ---------- account media ----------
 async function listWatchlist(userId) {
@@ -371,34 +520,56 @@ async function clearWatchProgress(userId) {
 }
 
 async function listComments(mediaType, itemId) {
-  return (await pool.query(
-    `SELECT client_id, media_type, item_id, author_name, body, created_at
-     FROM cinenova_comments WHERE media_type = $1 AND item_id = $2
-     ORDER BY created_at DESC, id DESC LIMIT 200`,
+  const rows = (await pool.query(
+    `WITH recent_roots AS (
+       SELECT id FROM cinenova_comments
+       WHERE media_type = $1 AND item_id = $2 AND parent_id IS NULL
+       ORDER BY created_at DESC, id DESC LIMIT 200
+     )
+     SELECT c.id, c.client_id, c.parent_id, c.media_type, c.item_id,
+            c.author_name, c.author_role, c.body, c.created_at
+     FROM cinenova_comments c
+     WHERE c.media_type = $1 AND c.item_id = $2
+       AND (c.id IN (SELECT id FROM recent_roots) OR c.parent_id IN (SELECT id FROM recent_roots))
+     ORDER BY c.created_at, c.id`,
     [mediaType, itemId],
-  )).rows.map((row) => ({
+  )).rows;
+  const commentMap = new Map(rows.map((row) => [Number(row.id), {
     client_id: row.client_id, media_type: row.media_type, item_id: row.item_id,
-    name: row.author_name, text: row.body, date: new Date(row.created_at).toISOString(),
+    name: row.author_name, sender: row.author_role, text: row.body,
+    date: new Date(row.created_at).toISOString(), replies: [],
+  }]));
+  const threaded = [];
+  for (const row of rows) {
+    const item = commentMap.get(Number(row.id));
+    if (row.parent_id) commentMap.get(Number(row.parent_id))?.replies.push(item);
+    else threaded.push(item);
+  }
+  return threaded.reverse().map((comment) => ({
+    ...comment,
+    replies: comment.replies.reverse(),
   }));
 }
-async function addComment({ clientId, userId, mediaType, itemId, name, text }) {
+async function addComment({ clientId, userId, mediaType, itemId, name, text, authorRole = 'user', parentId = null }) {
   const result = await pool.query(
-    `INSERT INTO cinenova_comments (client_id, user_id, media_type, item_id, author_name, body)
-     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (client_id) DO NOTHING
-     RETURNING client_id, media_type, item_id, author_name, body, created_at`,
-    [clientId, userId, mediaType, itemId, name, text],
+    `INSERT INTO cinenova_comments (client_id, parent_id, user_id, media_type, item_id, author_name, author_role, body, admin_read_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $7 = 'user' THEN NULL ELSE now() END)
+     ON CONFLICT (client_id) DO NOTHING
+     RETURNING client_id, parent_id, media_type, item_id, author_name, author_role, body, created_at`,
+    [clientId, parentId, userId, mediaType, itemId, name, authorRole, text],
   );
   if (result.rowCount) {
     const row = result.rows[0];
     return {
       created: true, comment: {
-        client_id: row.client_id, media_type: row.media_type, item_id: row.item_id,
-        name: row.author_name, text: row.body, date: new Date(row.created_at).toISOString(),
+        client_id: row.client_id, parent_id: row.parent_id,
+        media_type: row.media_type, item_id: row.item_id,
+        name: row.author_name, sender: row.author_role, text: row.body, date: new Date(row.created_at).toISOString(),
       },
     };
   }
   const existing = await pool.query(
-    `SELECT client_id, media_type, item_id, author_name, body, created_at
+    `SELECT client_id, parent_id, media_type, item_id, author_name, author_role, body, created_at
      FROM cinenova_comments WHERE client_id = $1 AND media_type = $2 AND item_id = $3`,
     [clientId, mediaType, itemId],
   );
@@ -406,10 +577,31 @@ async function addComment({ clientId, userId, mediaType, itemId, name, text }) {
   const row = existing.rows[0];
   return {
     created: false, comment: {
-      client_id: row.client_id, media_type: row.media_type, item_id: row.item_id,
-      name: row.author_name, text: row.body, date: new Date(row.created_at).toISOString(),
+      client_id: row.client_id, parent_id: row.parent_id,
+      media_type: row.media_type, item_id: row.item_id,
+      name: row.author_name, sender: row.author_role, text: row.body, date: new Date(row.created_at).toISOString(),
     },
   };
+}
+
+async function addAdminCommentReply({ parentId, clientId, userId, name, text }) {
+  const parentResult = await pool.query(
+    `SELECT id, parent_id, media_type, item_id FROM cinenova_comments WHERE id = $1`,
+    [Number(parentId)],
+  );
+  if (!parentResult.rowCount) return null;
+  const parent = parentResult.rows[0];
+  const rootId = parent.parent_id || parent.id;
+  const rootResult = await pool.query(
+    'SELECT media_type, item_id FROM cinenova_comments WHERE id = $1 AND parent_id IS NULL',
+    [rootId],
+  );
+  if (!rootResult.rowCount) return null;
+  const root = rootResult.rows[0];
+  return addComment({
+    clientId, userId, mediaType: root.media_type, itemId: root.item_id,
+    name, text, authorRole: 'admin', parentId: Number(rootId),
+  });
 }
 
 // ---------- uploads ----------
@@ -460,9 +652,12 @@ function handlePoster(file) {
 const resolvePoster = (pasted, uploaded) => uploaded || (String(pasted || '').trim() || null);
 
 module.exports = {
-  initialize, trackVisit, analyticsSummary, recentVisits, visitCount, deleteVisit, userVisits,
-  listUserMessages, addUserMessage, visits, subscribe, latestUpdates, addUpdate,
+  initialize, trackVisit, visitorLocation, analyticsSummary, recentVisits, visitCount, deleteVisit, userVisits,
+  listUserMessages, addUserMessage, userUnreadMessageCount, markUserMessagesRead, dismissUserItem,
+  adminInbox, adminUnreadCount, markAdminInboxRead, deleteUserMessage, deleteComment,
+  visits, subscribe, latestUpdates, addUpdate, deleteUpdate,
   listWatchlist, saveWatchlistItem, syncWatchlist, deleteWatchlistItem,
-  listWatchProgress, saveWatchProgress, syncWatchProgress, deleteWatchProgress, clearWatchProgress, listComments, addComment,
+  listWatchProgress, saveWatchProgress, syncWatchProgress, deleteWatchProgress, clearWatchProgress,
+  listComments, addComment, addAdminCommentReply,
   handleVideo, handlePoster, resolvePoster, fmtBytes,
 };

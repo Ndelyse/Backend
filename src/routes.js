@@ -791,7 +791,10 @@ async function commentsRoute(ctx) {
 
 // ============ updates / newsletter / track ============
 async function updatesRoute(ctx) {
-  if (ctx.method === 'GET') return ok({ updates: await svc.latestUpdates(num(ctx.query.limit ?? 5) || 5) });
+  if (ctx.method === 'GET') {
+    const user = await auth.currentUser(ctx);
+    return ok({ updates: await svc.latestUpdates(num(ctx.query.limit ?? 5) || 5, user?.id ?? null) });
+  }
   needPost(ctx);
   await auth.requireAdmin(ctx); auth.requireCsrf(ctx);
   const message = str(ctx.body.message).trim();
@@ -824,14 +827,83 @@ async function trackRoute(ctx, req) {
 
 async function messagesRoute(ctx) {
   const user = await auth.requireLogin(ctx);
-  if (ctx.method === 'GET') return ok({ messages: await svc.listUserMessages(user.id) });
+  if (ctx.method === 'GET') {
+    if (str(ctx.query.action) === 'unread-count') {
+      return ok({ unread_count: await svc.userUnreadMessageCount(user.id) });
+    }
+    return ok({ messages: await svc.listUserMessages(user.id) });
+  }
   needPost(ctx); auth.requireCsrf(ctx);
+  if (str(ctx.body.action) === 'mark-read') {
+    const updated = await svc.markUserMessagesRead(user.id);
+    return ok({ updated, unread_count: 0 });
+  }
+  if (str(ctx.body.action) === 'dismiss') {
+    const itemType = str(ctx.body.item_type);
+    if (!['update', 'message'].includes(itemType)) throw new ApiError('A valid item type is required.', 422);
+    if (!await svc.dismissUserItem(user.id, itemType, num(ctx.body.id))) {
+      throw new ApiError('Inbox item not found.', 404);
+    }
+    return ok(undefined, 'Item dismissed.');
+  }
   const message = str(ctx.body.message).trim();
   if (!message || message.length > 1000) throw new ApiError('Message is required and must be 1000 characters or fewer.', 422);
   return ok({ message: await svc.addUserMessage(user.id, 'user', message) }, 'Reply sent.');
 }
 
 // ============ admin ============
+async function adminMessagesRoute(ctx) {
+  const admin = await auth.requireAdmin(ctx);
+  if (ctx.method === 'GET') {
+    if (str(ctx.query.action) === 'unread-count') {
+      return ok({ unread_count: await svc.adminUnreadCount() });
+    }
+    return ok(await svc.adminInbox());
+  }
+  needPost(ctx); auth.requireCsrf(ctx);
+  const action = str(ctx.body.action);
+  if (action === 'mark-read') {
+    await svc.markAdminInboxRead();
+    return ok({ unread_count: 0 });
+  }
+  if (action === 'private-reply') {
+    const userId = num(ctx.body.user_id);
+    const message = str(ctx.body.message).trim();
+    if (!userId || !message || message.length > 1000) {
+      throw new ApiError('A user and a message of at most 1000 characters are required.', 422);
+    }
+    const target = await auth.findById(userId);
+    if (!target || target.role === 'admin') throw new ApiError('User not found.', 404);
+    return ok({ message: await svc.addUserMessage(userId, 'admin', message) }, 'Private reply sent.');
+  }
+  if (action === 'public-reply') {
+    const parentId = num(ctx.body.parent_id);
+    const message = str(ctx.body.message).trim();
+    if (!parentId || !message || [...message].length > 600) {
+      throw new ApiError('A comment and a reply of at most 600 characters are required.', 422);
+    }
+    const result = await svc.addAdminCommentReply({
+      parentId, clientId: crypto.randomUUID(), userId: admin.id,
+      name: String(admin.name || admin.username || 'CineNova Admin').slice(0, 40), text: message,
+    });
+    if (!result?.comment) throw new ApiError('Comment not found.', 404);
+    return ok({ comment: result.comment }, 'Public reply posted.');
+  }
+  if (action === 'delete') {
+    const type = str(ctx.body.item_type);
+    const id = num(ctx.body.id);
+    if (!id || !['message', 'comment', 'update'].includes(type)) {
+      throw new ApiError('A valid item type and id are required.', 422);
+    }
+    const removed = type === 'message' ? await svc.deleteUserMessage(id)
+      : type === 'comment' ? await svc.deleteComment(id)
+        : await svc.deleteUpdate(id);
+    if (!removed) throw new ApiError('Item not found.', 404);
+    return ok(undefined, 'Item deleted.');
+  }
+  throw new ApiError('Unknown action.', 400);
+}
+
 const SITE = { site_name: 'CineNova', tagline: 'Stream the Future of Entertainment',
   description: 'CineNova is a premium streaming destination for movies and series — trending titles, curated picks, and a library that keeps growing.',
   maintenance_mode: false, contact_email: 'support@cinenova.example', tmdb_enabled: true };
@@ -1357,6 +1429,7 @@ module.exports = {
   'catalog': catalogRoute, 'watch': watchRoute, 'owner-profile': ownerProfile, 'updates': updatesRoute,
   'newsletter': newsletterRoute, 'track': trackRoute, 'watchlist': watchlistRoute,
   'watch-progress': watchProgressRoute, 'comments': commentsRoute, 'messages': messagesRoute,
+  'admin/messages': adminMessagesRoute,
   'admin/dashboard': adminDashboard, 'admin/categories': adminCategories, 'admin/countries': adminCountries,
   'admin/settings': adminSettings, 'admin/owner-profile': adminOwnerProfile,
   'admin/users': adminUsers, 'admin/upload': adminUpload, 'admin/movies': adminMovies,
